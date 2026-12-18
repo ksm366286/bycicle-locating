@@ -32,17 +32,25 @@ typedef int (*bkl_urc_handler_t)(const char *line, void *ctx);
 /* 打开 UART 并让模组进入可接受指令的状态。 */
 esp_err_t bkl_at_init(int uart_num, int tx_gpio, int rx_gpio, int baud);
 
-/* 发送一条指令并等待期望前缀。out 为 NULL 时不回传内容。
+/* 发送一条同步指令并等待期望前缀。out 为 NULL 时不回传内容。
  *
- * expect_prefix 为空或 "OK" 时等最终 OK；否则收匹配行即返回。
- * 模组返回 ERROR/+CME ERROR 时返回 ESP_ERR_INVALID_RESPONSE，并把原始
- * 错误行复制到 out，调用方可据此区分 +CME ERROR: 516 等业务错误。 */
+ * expect_prefix 为空或 "OK" 时等最终 OK；否则数据行必须在 OK 之前出现，
+ * 收到数据行并消费终端 OK 后返回 ESP_OK；若直接收到 OK 但无匹配行，立刻返回
+ * ESP_ERR_NOT_FOUND（不空等到超时）。
+ * 模组返回 ERROR/+CME ERROR/+CMS ERROR 时返回 ESP_ERR_INVALID_RESPONSE，
+ * 并把原始错误行复制到 out，调用方可据此区分 +CME ERROR: 516 等业务错误。 */
 esp_err_t bkl_at_cmd(const char *cmd, const char *expect_prefix,
                      char *out, size_t out_cap, uint32_t timeout_ms);
 
 /* 同上，但超时不重试。时间门这类有总预算的调用使用。 */
 esp_err_t bkl_at_cmd_once(const char *cmd, const char *expect_prefix,
                           char *out, size_t out_cap, uint32_t timeout_ms);
+
+/* 异步 URC 指令（先回 OK，稍后回匹配 URC，如 QMTOPEN/QMTCONN/QMTDISC/QMTCLOSE）。
+ * 只发送一次，不盲目重试已在途的网络操作；收到 OK 后若等 URC 超时，不会误清
+ * 模组 UART 就绪状态。 */
+esp_err_t bkl_at_cmd_urc(const char *cmd, const char *expect_urc,
+                         char *out, size_t out_cap, uint32_t timeout_ms);
 
 /* 不发送命令，等一条匹配行及其终端 OK。用于两段式命令写完后等回执
  * （+QMTPUB / +QFUPL）。 */

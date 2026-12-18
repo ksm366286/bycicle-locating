@@ -6,6 +6,19 @@
 
 #define BKL_CFG_NAMESPACE "bkl"
 
+static bool is_safe_nvs_str(const char *s)
+{
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static esp_err_t read_string(nvs_handle_t h, const char *key, char *out, size_t cap)
 {
     size_t len = cap;
@@ -13,8 +26,12 @@ static esp_err_t read_string(nvs_handle_t h, const char *key, char *out, size_t 
     if (err != ESP_OK) {
         return err;
     }
-    if (len == 0 || len > cap) {
+    /* nvs_get_str 返回的长度含结尾 NUL，len <= 1 表示空串。 */
+    if (len <= 1 || len > cap || out[0] == '\0') {
         return ESP_ERR_INVALID_SIZE;
+    }
+    if (!is_safe_nvs_str(out)) {
+        return ESP_ERR_INVALID_ARG;
     }
     return ESP_OK;
 }

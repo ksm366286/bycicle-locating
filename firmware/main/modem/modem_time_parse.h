@@ -27,6 +27,11 @@ void bkl_time_split_budget(uint32_t total_ms, uint32_t *qlts_ms, uint32_t *cclk_
 
 /* 接受 "+QLTS: \"yy/MM/dd,hh:mm:ss±zz[,dst]\"" 或 "+CCLK: ..."；
  * 也接受不带前缀/引号的同类日期串。±zz 为 15 分钟时区步长。
+ *
+ * 注意 EC800MCNGB 实测差异（2026-12-18）：
+ *   - AT+QLTS=2 返回本地时间 + 时区偏移（如 14:26:55+32），需减去 ±zz*15 min 得 UTC；
+ *   - AT+CCLK? 返回的 hh:mm:ss 已经是 GMT/UTC（如 06:26:56+32），±zz 仅作时区标注，
+ *     不再相减（否则会偏慢 8 小时）。
  * 返回 0 成功；-1 格式错误、字段越界或时间不在合理范围。 */
 int bkl_time_parse_qlts(const char *line, int64_t *epoch_s);
 int bkl_time_parse_cclk(const char *line, int64_t *epoch_s);

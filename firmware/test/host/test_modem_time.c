@@ -22,19 +22,24 @@ int main(void)
     CHECK(bkl_time_parse_qlts("+QLTS: \"2026/12/01,11:20:30+00\"", &e) == 0);
     CHECK(e == 1796124030LL);
 
-    /* 同一时刻的 UTC+8 本地表示 */
+    /* 同一时刻的 UTC+8 本地表示（AT+QLTS=2 返回本地时间 + 时区偏移） */
     e = 0;
     CHECK(bkl_time_parse_qlts("+QLTS: \"2026/12/01,19:20:30+32,0\"", &e) == 0);
     CHECK(e == 1796124030LL);
 
+    /* EC800M 实测 AT+CCLK? 返回 UTC/GMT + 时区标注，不再重复减去时区。 */
     e = 0;
-    CHECK(bkl_time_parse_cclk("+CCLK: \"26/12/01,19:20:30+32\"", &e) == 0);
+    CHECK(bkl_time_parse_cclk("+CCLK: \"26/12/01,11:20:30+32\"", &e) == 0);
     CHECK(e == 1796124030LL);
 
-    /* UTC-5 */
     e = 0;
-    CHECK(bkl_time_parse_cclk("+CCLK: \"26/12/01,06:20:30-20\"", &e) == 0);
+    CHECK(bkl_time_parse_cclk("+CCLK: \"26/12/01,11:20:30-20\"", &e) == 0);
     CHECK(e == 1796124030LL);
+
+    /* 真机样本（2026-12-18 14:26:56 CST = 06:26:56 UTC） */
+    e = 0;
+    CHECK(bkl_time_parse_cclk("+CCLK: \"26/12/18,06:26:56+32\"", &e) == 0);
+    CHECK(e == 1797575216LL);
 
     /* 闰日 */
     e = 0;

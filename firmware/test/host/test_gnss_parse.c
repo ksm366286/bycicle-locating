@@ -138,6 +138,21 @@ int main(void)
         "+QGPSLOC: 130618.000,3150.8076N,11711.9039E,0.8,89.5,1,0.00,0.0,0.0,110926,12";
     CHECK(bkl_gnss_parse_qgpsloc(bad_fix, &p, &satellites) == ESP_ERR_INVALID_ARG);
 
+    /* 更高小数精度（如海拔 2 位小数）与正北航向 360.00 应正常解析而非丢点。 */
+    const char *extra_prec =
+        "+QGPSLOC: 130618.000,31.8467801,117.1983802,1.234,31.15,3,360.00,1.0336,0.558,110926,12";
+    memset(&p, 0, sizeof(p));
+    satellites = 0;
+    CHECK(bkl_gnss_parse_qgpsloc(extra_prec, &p, &satellites) == ESP_OK);
+    CHECK(p.alt_cm == 3120);
+    CHECK(p.hdop_x10 == 12);
+    CHECK(p.course_cdeg == 0);
+    CHECK(p.fix == 3);
+
+    const char *bad_course =
+        "+QGPSLOC: 130618.000,3150.8076N,11711.9039E,0.8,89.5,2,360.01,0.0,0.0,110926,12";
+    CHECK(bkl_gnss_parse_qgpsloc(bad_course, &p, &satellites) == ESP_ERR_INVALID_ARG);
+
     const char *bad_date =
         "+QGPSLOC: 130618.000,3150.8076N,11711.9039E,0.8,89.5,2,0.00,0.0,0.0,310226,12";
     CHECK(bkl_gnss_parse_qgpsloc(bad_date, &p, &satellites) == ESP_ERR_INVALID_ARG);

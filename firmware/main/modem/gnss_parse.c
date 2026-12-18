@@ -89,14 +89,20 @@ static int parse_fixed(const char *s, int max_int_digits, int scale_digits, int6
 
     int frac_digits = 0;
     int64_t frac = 0;
+    bool round_up = false;
+    bool saw_extra = false;
     if (*s == '.') {
         s++;
         while (is_digit(*s)) {
-            if (frac_digits >= scale_digits) {
-                return -1;
+            if (frac_digits < scale_digits) {
+                frac = frac * 10 + (*s - '0');
+                frac_digits++;
+            } else if (!saw_extra) {
+                /* 模组固件版本可能输出多于预期的小数位（如海拔两位小数），
+                 * 按首位多余数字四舍五入，不因精度更高而丢弃有效定位。 */
+                round_up = (*s >= '5');
+                saw_extra = true;
             }
-            frac = frac * 10 + (*s - '0');
-            frac_digits++;
             s++;
         }
         if (frac_digits == 0) {
@@ -112,7 +118,7 @@ static int parse_fixed(const char *s, int max_int_digits, int scale_digits, int6
         frac_digits++;
     }
 
-    int64_t result = value * pow10_int(scale_digits) + frac;
+    int64_t result = value * pow10_int(scale_digits) + frac + (round_up ? 1 : 0);
     *out = negative ? -result : result;
     return 0;
 }
@@ -351,7 +357,7 @@ esp_err_t bkl_gnss_parse_qgpsloc(const char *response, bkl_point_t *out,
 
     /* HDOP 真机为 2 位小数（如 4.72）；统一按 x100 解析再换算 x10。 */
     int64_t hdop100 = 0;
-    if (parse_fixed(fields[3], 2, 2, &hdop100) != 0 || hdop100 < 0 || hdop100 > 9999) {
+    if (parse_fixed(fields[3], 3, 2, &hdop100) != 0 || hdop100 < 0 || hdop100 > 99999) {
         return ESP_ERR_INVALID_ARG;
     }
     hdop = (hdop100 + 5) / 10;
@@ -363,10 +369,13 @@ esp_err_t bkl_gnss_parse_qgpsloc(const char *response, bkl_point_t *out,
     if (parse_uint(fields[5], 1, &fix) != 0 || (fix != 2 && fix != 3)) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* COG 可能为空（真机 "3,,1.033"），按 0 处理。 */
+    /* COG 可能为空（真机 "3,,1.033"），按 0 处理；部分接收机把正北报成 360.00。 */
     if (fields[6][0] != '\0') {
-        if (parse_fixed(fields[6], 3, 2, &course) != 0 || course < 0 || course >= 36000) {
+        if (parse_fixed(fields[6], 3, 2, &course) != 0 || course < 0 || course > 36000) {
             return ESP_ERR_INVALID_ARG;
+        }
+        if (course == 36000) {
+            course = 0;
         }
     }
     /* 对地速度 km/h，真机为 3 位小数（如 1.033）。 */
@@ -380,7 +389,7 @@ esp_err_t bkl_gnss_parse_qgpsloc(const char *response, bkl_point_t *out,
             return ESP_ERR_INVALID_ARG;
         }
     }
-    if (parse_uint(fields[10], 2, &nsat) != 0 || nsat > 255) {
+    if (parse_uint(fields[10], 3, &nsat) != 0 || nsat > 255) {
         return ESP_ERR_INVALID_ARG;
     }
 

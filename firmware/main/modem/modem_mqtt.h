@@ -48,3 +48,7 @@ esp_err_t bkl_mqtt_publish(const char *topic, const char *payload, size_t len,
                            uint8_t qos, bool retain);
 esp_err_t bkl_mqtt_subscribe_cmd(const char *device_id);
 bool      bkl_mqtt_connected(void);
+
+/* 主动向模组查询 AT+QMTCONN? 核对会话是否仍为已连接（state=3）。
+ * 防止 URC 丢失导致长期处于“假在线”；确认断链时同步清除连接标志。 */
+bool      bkl_mqtt_check_alive(void);

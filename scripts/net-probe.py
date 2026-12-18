@@ -3,13 +3,15 @@
 # Verifies the prerequisites for MQTT: PDP context activation and DNS.
 # ASCII only (shipped through the raw REPL).
 #
-# PIN must match the wiring; verified 2026-10-30 as TX=17, RX=16.
+# PIN must match the wiring; verified 2026-12-18 as TX=16, RX=17
+# (ESP32 GPIO16 -> EC800M RX, EC800M TX -> ESP32 GPIO17; matches firmware Kconfig).
+# Never set TX_PIN=17 when EC800M TX is wired to GPIO17 (output contention risk).
 
 import machine
 import time
 
-TX_PIN = 17
-RX_PIN = 16
+TX_PIN = 16
+RX_PIN = 17
 BAUD = 115200
 
 u = machine.UART(1, baudrate=BAUD, tx=TX_PIN, rx=RX_PIN, timeout=500)

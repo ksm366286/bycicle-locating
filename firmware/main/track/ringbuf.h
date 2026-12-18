@@ -75,6 +75,9 @@ int bkl_ringbuf_commit_until(bkl_ringbuf_t *rb, uint32_t last_seq);
 uint32_t bkl_ringbuf_count(const bkl_ringbuf_t *rb);
 uint32_t bkl_ringbuf_dropped(const bkl_ringbuf_t *rb);
 
+/* 在同一临界区读出有效条数与累计丢弃数，避免心跳日志拿到跨时刻的组合。 */
+void bkl_ringbuf_stats(const bkl_ringbuf_t *rb, uint32_t *count, uint32_t *dropped);
+
 /* 供调用方持久化到 NVS。 */
 uint32_t bkl_ringbuf_head(const bkl_ringbuf_t *rb);
 uint32_t bkl_ringbuf_tail(const bkl_ringbuf_t *rb);

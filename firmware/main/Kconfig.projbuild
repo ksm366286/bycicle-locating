@@ -25,6 +25,32 @@ menu "自行车定位设备"
             固件把内置私有 CA 上传到该路径，EC800M 的 TLS 用它验证 broker。
             路径只在模组内部使用，不需要与开发机文件系统一致。
 
+    config BKL_MODEM_UART_NUM
+        int "EC800M 模组 UART 端口号"
+        range 1 2
+        default 1
+        help
+            UART0 保留给控制台与烧录，EC800M 使用 UART1 或 UART2。
+
+    config BKL_MODEM_TX_GPIO
+        int "EC800M 模组 UART TX 引脚（ESP32 输出 → 模组 RX）"
+        default 16
+        help
+            必须与实物接线一致（2026-12-18 实测为 TX=16、RX=17；若 GPIO16 损坏
+            改接其他脚，请同步调整此项）。接反或配错将导致模组无应答。
+
+    config BKL_MODEM_RX_GPIO
+        int "EC800M 模组 UART RX 引脚（模组 TX → ESP32 输入）"
+        default 17
+        help
+            必须与实物接线一致（见 docs/hardware.md §3.1）。
+
+    config BKL_MODEM_BAUD
+        int "EC800M 模组串口波特率"
+        default 115200
+        help
+            EC800M 主串口默认 115200 8N1。
+
     config BKL_SAMPLE_INTERVAL_S
         int "骑行采样间隔（秒）"
         range 5 600

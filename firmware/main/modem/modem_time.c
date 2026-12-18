@@ -104,6 +104,9 @@ static esp_err_t query_with_retry(const char *cmd, const char *prefix, char *lin
                                   size_t line_cap, uint32_t total_ms, TickType_t start)
 {
     for (;;) {
+        if (!bkl_at_ready()) {
+            return ESP_ERR_INVALID_STATE;
+        }
         uint32_t budget = remaining_ms(total_ms, start);
         if (budget == 0) {
             return ESP_ERR_TIMEOUT;
@@ -123,6 +126,10 @@ static esp_err_t query_with_retry(const char *cmd, const char *prefix, char *lin
 
 esp_err_t bkl_time_sync(uint32_t timeout_ms)
 {
+    if (!bkl_at_ready()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     char line[BKL_AT_LINE_MAX];
     int64_t epoch = 0;
 
@@ -149,6 +156,10 @@ esp_err_t bkl_time_sync(uint32_t timeout_ms)
         ESP_LOGW(TAG, "QLTS 查询失败（%s）: %s", esp_err_to_name(qerr), line);
     }
 
+    if (!bkl_at_ready()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     epoch = 0;
     line[0] = '\0';
     TickType_t c_start = xTaskGetTickCount();
@@ -169,6 +180,9 @@ esp_err_t bkl_time_sync(uint32_t timeout_ms)
 
     TickType_t g_start = xTaskGetTickCount();
     for (;;) {
+        if (!bkl_at_ready()) {
+            return ESP_ERR_INVALID_STATE;
+        }
         uint32_t budget = remaining_ms(gnss_ms, g_start);
         if (budget == 0) {
             break;

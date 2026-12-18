@@ -16,7 +16,7 @@
 | 信号 | `AT+CSQ` → `31,99`（满格） | AT 探测 |
 | 网络注册 | `AT+CREG?` / `AT+CGREG?` → `0,1`（已注册，含数据域） | AT 探测 |
 | GNSS | `AT+QGPS=1` → `OK`；`AT+QGPSLOC?` → `CME ERROR: 516`（室内未定位） | AT 探测 |
-| UART 接线 | TX=GPIO4、RX=GPIO17、115200 8N1，**已跑通**（as-built；GPIO16 曾误接 5V 已弃用） | 固件实测 |
+| UART 接线 | TX=GPIO16、RX=GPIO17、115200 8N1，**已跑通**（2026-12-18 新板实测，固件经 Kconfig 可配；旧板曾因 GPIO16 误接 5V 临时改用 TX=GPIO4） | 固件与脚本实测 |
 | 模组供电 | 5 V（板载稳压），`PWRKEY` **未接也能自启** | 实测 |
 | APN / 网络 | `CMNET`；`TDD LTE`、`46000`、`LTE BAND 40`；`AT+CGATT?` → 1 | `scripts/net-probe.py` |
 | 数据链路 | `AT+QIACT=1` → OK；IP **`10.43.116.225`** | 同上 |
@@ -72,7 +72,7 @@ S3 的引脚规则与经典 ESP32 差别很大，踩过的坑写在表后。
 
 | 信号 | GPIO | 方向 | 说明 |
 |---|---|---|---|
-| `MODEM_TX` / `MODEM_RX` | **4 / 17** | out / in | UART1，115200 8N1，接 EC800M 主串口（as-built，**已实测跑通**）。GPIO16 曾误接 5V、输入不可靠，故模组 TX 接 17、ESP32 TX 接 4；GPIO4 原计划为 `IMU_INT`，实物 IMU 未接。 |
+| `MODEM_TX` / `MODEM_RX` | **16 / 17** | out / in | UART1，115200 8N1，接 EC800M 主串口（2026-12-18 新板实测跑通；通过 Kconfig `BKL_MODEM_TX_GPIO` / `BKL_MODEM_RX_GPIO` 可配，旧板 GPIO16 受损时改配 4 / 17）。 |
 | `MODEM_PWRKEY` | 15 | out | 拉低 > 1 s 开机/关机；**实物未接**（模组上电自启），低功耗阶段才需要 |
 | `MODEM_RESET` | — | out | 低有效；**实物未接**，原设计占用的 GPIO7 实际被灯板驱动拿走 |
 | `LIGHT_PWM` | **7** | out | 发光板驱动的 `TRIG/PWM`（as-built），PWM 调亮度/闪烁 |
@@ -80,7 +80,7 @@ S3 的引脚规则与经典 ESP32 差别很大，踩过的坑写在表后。
 | `AUDIO_BCLK` | **13** | out | I²S 位时钟（= `SCK`），接音频模块 `BCLK` |
 | `AUDIO_DIN` | **12** | out | I²S 数据（ESP32 → 模块），接音频模块 `DIN` |
 | `MODEM_RI` | 8 | in | 模组有 URC/来电时唤醒 ESP32（下降沿） |
-| `IMU_INT` | — | in | 原计划 GPIO4，as-built 被 `MODEM_TX` 占用；MPU-6050 实物未接，后续重新分配 |
+| `IMU_INT` | 4 | in | 预留给 MPU-6050 中断（实物未接；旧板临时占用 GPIO4 作 `MODEM_TX` 时需避开） |
 | `I2C_SDA` / `I2C_SCL` | 5 / 6 | io | MPU-6050（0x68）与 ST25DV16K（0x53）共用总线 |
 | `TAG_GPO` | 9 | in | ST25DV 中断：RF 场检测 / 写入完成 / 邮箱消息 |
 | `BUTTON` | 21 | in | 上拉，低有效；长按 10 s |
@@ -101,7 +101,7 @@ S3 的引脚规则与经典 ESP32 差别很大，踩过的坑写在表后。
 | 灯板控制 | 驱动板 `TRIG/PWM` → ESP32 **GPIO7**；驱动板 `GND` → 电源板 `GND` | 与 `MODEM_RESET` 冲突，以实物为准 |
 | ESP32 供电 | 电源板 `5V`/`GND` → 排针 `in5V`/`GND` | — |
 | 模组供电 | 电源板 `5V`/`GND` → 模组 `5V`/`GND`（模组板载稳压） | 实测可用 |
-| 模组串口 | 模组 `TX` → ESP32 **GPIO17**，模组 `RX` → ESP32 **GPIO4**（as-built；GPIO16 曾误接 5V 已弃用） | 已实测跑通（含 MQTT/GNSS） |
+| 模组串口 | 模组 `TX` → ESP32 **GPIO17**，模组 `RX` → ESP32 **GPIO16**（2026-12-18 实测；旧板 GPIO16 受损时改接 GPIO4） | 已实测跑通（含 MQTT/TLS/willex LWT） |
 | 模组 `PWK`/`RST`/`BAT` | **未接**（模组上电自启） | 低功耗阶段再接 `PWRKEY`/`RESET` |
 | 电源板 `3.3V`、`+ADJ` | **目前未接任何负载** | `+ADJ` = 可调输出；若给模组 `BAT` 供电必须先调到 3.8 V（量程 3.3–4.3 V），**不可直连 5 V/12 V** |
 

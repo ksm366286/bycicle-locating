@@ -48,13 +48,17 @@ int bkl_at_line_acc_feed(bkl_at_line_acc_t *acc, char c, char *out, size_t out_c
         }
         memcpy(out, acc->buf, len);
         out[len] = '\0';
-        if (len > 0 && out[len - 1] == '\r') {
-            out[len - 1] = '\0';
+        /* Quectel 模组常输出 \r\r\n，剥掉所有尾部 \r，避免影响 RDY/OK 精确匹配。 */
+        while (len > 0 && out[len - 1] == '\r') {
+            out[--len] = '\0';
         }
         return 1;
     }
 
     if (acc->overflow) {
+        return 0;
+    }
+    if (acc->len == 0 && c == '\r') {
         return 0;
     }
     if (acc->len + 1 >= sizeof(acc->buf)) {
@@ -72,6 +76,19 @@ void bkl_at_state_begin(bkl_at_cmd_state_t *st, bool expect_ok)
     }
     st->pending = true;
     st->expect_ok = expect_ok;
+    st->allow_urc_after_ok = !expect_ok;
+    st->have_match = false;
+    st->ok_seen = false;
+}
+
+void bkl_at_state_begin_sync(bkl_at_cmd_state_t *st)
+{
+    if (st == NULL) {
+        return;
+    }
+    st->pending = true;
+    st->expect_ok = false;
+    st->allow_urc_after_ok = false;
     st->have_match = false;
     st->ok_seen = false;
 }
@@ -105,6 +122,10 @@ bkl_at_action_t bkl_at_state_step(bkl_at_cmd_state_t *st, bkl_at_line_kind_t kin
             st->pending = false;
             return BKL_AT_ACTION_COMPLETE;
         }
+        if (!st->allow_urc_after_ok) {
+            st->pending = false;
+            return BKL_AT_ACTION_NO_MATCH;
+        }
         st->ok_seen = true;
         return BKL_AT_ACTION_IGNORE;
     }
@@ -113,6 +134,15 @@ bkl_at_action_t bkl_at_state_step(bkl_at_cmd_state_t *st, bkl_at_line_kind_t kin
         return BKL_AT_ACTION_URC;
     }
     return BKL_AT_ACTION_IGNORE;
+}
+
+bool bkl_at_is_rdy(const char *line)
+{
+    if (line == NULL) {
+        return false;
+    }
+    const char *s = skip_ws(line);
+    return trimmed_len(s) == 3 && strncmp(s, "RDY", 3) == 0;
 }
 
 bkl_at_line_kind_t bkl_at_classify_line(const char *line, const char *expect_prefix)
@@ -129,7 +159,8 @@ bkl_at_line_kind_t bkl_at_classify_line(const char *line, const char *expect_pre
     if (len == 5 && strncmp(s, "ERROR", 5) == 0) {
         return BKL_AT_LINE_ERROR;
     }
-    if (len >= 10 && strncmp(s, "+CME ERROR", 10) == 0) {
+    if (len >= 10 &&
+        (strncmp(s, "+CME ERROR", 10) == 0 || strncmp(s, "+CMS ERROR", 10) == 0)) {
         return BKL_AT_LINE_ERROR;
     }
     /* 模组重启会输出 RDY；必须按 URC 分发，用于清除会话/在线状态。 */

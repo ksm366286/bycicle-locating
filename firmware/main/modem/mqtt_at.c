@@ -56,55 +56,20 @@ int bkl_mqtt_at_conn(char *buf, size_t cap, int link, const char *client_id,
                            client_id, user, password));
 }
 
-/* 把 payload 追加进 AT 字符串：引号和反斜杠需要转义，控制字符直接拒绝。 */
-static int append_escaped(char *buf, size_t cap, size_t *off, const char *s, size_t len)
-{
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x20 || c == 0x7f) {
-            return -1;
-        }
-        if (c == '"' || c == '\\') {
-            if (*off + 1 >= cap) {
-                return -1;
-            }
-            buf[(*off)++] = '\\';
-        }
-        if (*off + 1 >= cap) {
-            return -1;
-        }
-        buf[(*off)++] = (char)c;
-    }
-    buf[*off] = '\0';
-    return 0;
-}
-
-int bkl_mqtt_at_will(char *buf, size_t cap, int link, const char *topic,
-                     const char *payload, size_t payload_len)
+int bkl_mqtt_at_willex(char *buf, size_t cap, int link, const char *topic,
+                       size_t payload_len)
 {
     if (buf == NULL || cap == 0 || !valid_id(link) ||
         !safe_str(topic) || *topic == '\0' || strlen(topic) > 256U ||
-        payload == NULL || payload_len == 0 || payload_len > 256U) {
+        payload_len == 0 || payload_len > 256U) {
         return -1;
     }
 
-    /* 参数顺序：<client_idx>,<will_fg>,<will_qos>,<will_retain>,<will_topic>,<will_msg>。
+    /* 参数顺序：<client_idx>,<will_fg>,<will_qos>,<will_retain>,<will_topic>,<will_len>。
      * QoS 与 retain 固定为 1，见 docs/protocol.md §2.1。 */
-    int n = snprintf(buf, cap, "AT+QMTCFG=\"will\",%d,1,1,1,\"%s\",\"", link, topic);
-    if (n < 0 || (size_t)n >= cap) {
-        return -1;
-    }
-
-    size_t off = (size_t)n;
-    if (append_escaped(buf, cap, &off, payload, payload_len) != 0) {
-        return -1;
-    }
-    if (off + 1 >= cap) {
-        return -1;
-    }
-    buf[off++] = '"';
-    buf[off] = '\0';
-    return (int)off;
+    return finish(cap,
+                  snprintf(buf, cap, "AT+QMTCFG=\"willex\",%d,1,1,1,\"%s\",%lu",
+                           link, topic, (unsigned long)payload_len));
 }
 
 int bkl_mqtt_at_pubex(char *buf, size_t cap, int link, uint16_t msg_id, uint8_t qos,
@@ -252,21 +217,35 @@ int bkl_mqtt_at_parse_conn(const char *line, int *link, int *result, int *state)
     return 0;
 }
 
+int bkl_mqtt_at_parse_conn_query(const char *line, int *link, int *state)
+{
+    if (link == NULL || state == NULL) {
+        return -1;
+    }
+    long long v[2];
+    if (parse_fields(line, "+QMTCONN:", 2, v) != 0 ||
+        v[0] < 0 || v[0] > BKL_MQTT_ID_MAX ||
+        v[1] < INT32_MIN || v[1] > INT32_MAX) {
+        return -1;
+    }
+    *link = (int)v[0];
+    *state = (int)v[1];
+    return 0;
+}
+
 int bkl_mqtt_at_parse_pub(const char *line, int *link, uint16_t *msg_id, int *result)
 {
     if (line == NULL || link == NULL || msg_id == NULL || result == NULL) {
         return -1;
     }
     /* EC800M 实际回报 +QMTPUBEX:，旧固件可能回报 +QMTPUB:，两种都要认。 */
-    const char *p = strstr(line, "+QMTPUB");
+    const char *p = after_prefix(line, "+QMTPUBEX:");
+    if (p == NULL) {
+        p = after_prefix(line, "+QMTPUB:");
+    }
     if (p == NULL) {
         return -1;
     }
-    p = strchr(p, ':');
-    if (p == NULL) {
-        return -1;
-    }
-    p++;
 
     long long v[3];
     for (int i = 0; i < 3; i++) {
@@ -319,18 +298,71 @@ int bkl_mqtt_at_parse_stat(const char *line, int *link, int *result)
     return 0;
 }
 
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
 int bkl_mqtt_at_parse_qfupl(const char *line, size_t *size, uint32_t *checksum)
 {
-    if (size == NULL || checksum == NULL) {
+    if (line == NULL || size == NULL || checksum == NULL) {
         return -1;
     }
-    long long v[2];
-    if (parse_fields(line, "+QFUPL:", 2, v) != 0 ||
-        v[0] < 0 || (unsigned long long)v[0] > (unsigned long long)SIZE_MAX ||
-        v[1] < 0 || (unsigned long long)v[1] > (unsigned long long)UINT32_MAX) {
+    const char *p = after_prefix(line, "+QFUPL:");
+    if (p == NULL) {
         return -1;
     }
-    *size = (size_t)v[0];
-    *checksum = (uint32_t)v[1];
+
+    long long sz = 0;
+    if (read_ll(&p, &sz) != 0 || sz < 0 ||
+        (unsigned long long)sz > (unsigned long long)SIZE_MAX) {
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != ',') {
+        return -1;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+
+    /* Quectel +QFUPL 的校验和是 16 位十六进制（如 2d19），可选 0x 前缀。 */
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+    }
+    uint32_t cksum = 0;
+    int digits = 0;
+    int hv;
+    while ((hv = hex_val(*p)) >= 0) {
+        if (++digits > 8) {
+            return -1;
+        }
+        cksum = (cksum << 4) | (uint32_t)hv;
+        p++;
+    }
+    if (digits == 0) {
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p != '\0') {
+        return -1;
+    }
+
+    *size = (size_t)sz;
+    *checksum = cksum;
     return 0;
 }

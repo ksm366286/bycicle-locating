@@ -45,28 +45,22 @@ int main(void)
     CHECK(n > 0);
     CHECK(strcmp(buf, "AT+QSSLCFG=\"cacert\",0,\"/mqtt-ca.pem\"") == 0);
 
-    /* 遗嘱：JSON 里的引号必须转义成 AT 字符串形式，QoS 1、retained。 */
+    /* 遗嘱：改用 willex 按长度经 '>' 写原始 JSON，QoS 1、retained。 */
     char will[512];
     const char *will_json = "{\"v\":1,\"online\":false}";
-    n = bkl_mqtt_at_will(will, sizeof(will), 0,
-                         "v1/device/BKL-2026-000001/status",
-                         will_json, strlen(will_json));
+    n = bkl_mqtt_at_willex(will, sizeof(will), 0,
+                           "v1/device/BKL-2026-000001/status",
+                           strlen(will_json));
     CHECK(n == (int)strlen(will));
     CHECK(strcmp(will,
-                 "AT+QMTCFG=\"will\",0,1,1,1,\"v1/device/BKL-2026-000001/status\","
-                 "\"{\\\"v\\\":1,\\\"online\\\":false}\"") == 0);
+                 "AT+QMTCFG=\"willex\",0,1,1,1,\"v1/device/BKL-2026-000001/status\",22") == 0);
 
-    CHECK(bkl_mqtt_at_will(will, 16, 0, "t", "x", 1) == -1);
-    CHECK(bkl_mqtt_at_will(will, sizeof(will), 0, NULL, "x", 1) == -1);
-    CHECK(bkl_mqtt_at_will(will, sizeof(will), 0, "t", NULL, 1) == -1);
-    CHECK(bkl_mqtt_at_will(will, sizeof(will), 0, "t", "x", 0) == -1);
-    CHECK(bkl_mqtt_at_will(will, sizeof(will), 0, "t\"x", "x", 1) == -1);
-    CHECK(bkl_mqtt_at_will(will, sizeof(will), 0, "t", "a\nb", 3) == -1);
-
-    char long_payload[258];
-    memset(long_payload, 'a', 257);
-    long_payload[257] = '\0';
-    CHECK(bkl_mqtt_at_will(will, sizeof(will), 0, "t", long_payload, 257) == -1);
+    CHECK(bkl_mqtt_at_willex(will, 16, 0, "t", 1) == -1);
+    CHECK(bkl_mqtt_at_willex(will, sizeof(will), 0, NULL, 1) == -1);
+    CHECK(bkl_mqtt_at_willex(will, sizeof(will), 0, "t", 0) == -1);
+    CHECK(bkl_mqtt_at_willex(will, sizeof(will), 0, "t\"x", 1) == -1);
+    CHECK(bkl_mqtt_at_willex(will, sizeof(will), 0, "t", 256) > 0);
+    CHECK(bkl_mqtt_at_willex(will, sizeof(will), 0, "t", 257) == -1);
 
     /* 缓冲区不足 */
     CHECK(bkl_mqtt_at_open(buf, 8, 0, "h", 8883) == -1);
@@ -110,6 +104,14 @@ int main(void)
     CHECK(bkl_mqtt_at_parse_conn("+QMTCONN: 0,0,4", &link, &result, &state) == 0);
     CHECK(link == 0 && result == 0 && state == 4);
 
+    /* AT+QMTCONN? 主动查询：两个字段 <link>,<state>（3=已连接）。 */
+    CHECK(bkl_mqtt_at_parse_conn_query("+QMTCONN: 0,3", &link, &state) == 0);
+    CHECK(link == 0 && state == 3);
+    CHECK(bkl_mqtt_at_parse_conn_query("+QMTCONN: 0,2", &link, &state) == 0);
+    CHECK(link == 0 && state == 2);
+    CHECK(bkl_mqtt_at_parse_conn_query("+QMTCONN: 0,0,0", &link, &state) == -1);
+    CHECK(bkl_mqtt_at_parse_conn_query(NULL, &link, &state) == -1);
+
     /* 模组主动上报掉线：+QMTSTAT: <link>,<code> */
     CHECK(bkl_mqtt_at_parse_stat("+QMTSTAT: 0,1", &link, &result) == 0);
     CHECK(link == 0 && result == 1);
@@ -120,13 +122,22 @@ int main(void)
 
     CHECK(bkl_mqtt_at_parse_pub("+QMTPUB: 0,7,0", &link, &msg_id, &result) == 0);
     CHECK(link == 0 && msg_id == 7 && result == 0);
+    CHECK(bkl_mqtt_at_parse_pub("+QMTPUBEX: 0,12,0", &link, &msg_id, &result) == 0);
+    CHECK(link == 0 && msg_id == 12 && result == 0);
+    CHECK(bkl_mqtt_at_parse_pub("+QMTPUBFOO: 0,7,0", &link, &msg_id, &result) == -1);
     CHECK(bkl_mqtt_at_parse_pub("+QMTPUB: 0,65535,0", &link, &msg_id, &result) == 0);
     CHECK(msg_id == 65535);
     CHECK(bkl_mqtt_at_parse_pub("+QMTPUB: 0,0,0", &link, &msg_id, &result) == -1);
     CHECK(bkl_mqtt_at_parse_pub("+QMTPUB: 0,70000,0", &link, &msg_id, &result) == -1);
 
+    /* +QFUPL 的校验和为十六进制（如 2d19、a0f3）。 */
     CHECK(bkl_mqtt_at_parse_qfupl("+QFUPL: 1234,5678", &size, &checksum) == 0);
-    CHECK(size == 1234 && checksum == 5678);
+    CHECK(size == 1234 && checksum == 0x5678U);
+    CHECK(bkl_mqtt_at_parse_qfupl("+QFUPL: 1862,2d19", &size, &checksum) == 0);
+    CHECK(size == 1862 && checksum == 0x2d19U);
+    CHECK(bkl_mqtt_at_parse_qfupl("+QFUPL: 1862,0xA0F3", &size, &checksum) == 0);
+    CHECK(size == 1862 && checksum == 0xa0f3U);
+    CHECK(bkl_mqtt_at_parse_qfupl("+QFUPL: 1862,zzzz", &size, &checksum) == -1);
 
     CHECK(bkl_mqtt_at_parse_open("OK", &link, &result) == -1);
     CHECK(bkl_mqtt_at_parse_open(NULL, &link, &result) == -1);

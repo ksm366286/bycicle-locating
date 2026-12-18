@@ -15,7 +15,8 @@ static const char *TAG = "bkl.at";
 
 #define BKL_AT_URC_MAX 4
 #define BKL_AT_READ_CHUNK 256
-#define BKL_AT_PROBE_TIMEOUT_MS 2000
+#define BKL_AT_PROBE_TIMEOUT_MS 1000
+#define BKL_AT_PROBE_ATTEMPTS 3
 #define BKL_AT_STALE_MS 3000
 
 static int s_uart_num = -1;
@@ -41,7 +42,9 @@ static volatile bool s_acc_reset_req;
 static SemaphoreHandle_t s_prompt_lock;
 static SemaphoreHandle_t s_prompt_sem;
 static bool s_prompt_armed;
+static bool s_prompt_failed;
 static char s_prompt_prefix[BKL_AT_LINE_MAX];
+static char s_prompt_err_line[BKL_AT_LINE_MAX];
 
 static struct {
     bkl_at_cmd_state_t state;
@@ -109,16 +112,51 @@ static void dispatch_urc(const char *line)
     }
 }
 
+static void copy_out(char *out, size_t out_cap, const char *src)
+{
+    if (out == NULL || out_cap == 0) {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= out_cap) {
+        n = out_cap - 1;
+    }
+    memcpy(out, src, n);
+    out[n] = '\0';
+}
+
+static TickType_t lock_wait_ticks(uint32_t timeout_ms)
+{
+    uint32_t wait_ms = timeout_ms > UINT32_MAX - 1000U ? UINT32_MAX : timeout_ms + 1000U;
+    return pdMS_TO_TICKS(wait_ms);
+}
+
 static void handle_line(const char *line)
 {
     bkl_at_line_kind_t kind = bkl_at_classify_line(line, NULL);
+    bool is_rdy = bkl_at_is_rdy(line);
+
+    /* 模组重启：清掉就绪状态、立刻中止在途命令，再把 RDY 分发给上层清理会话。 */
+    if (is_rdy) {
+        s_modem_ready = false;
+        bool wake = false;
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        if (s_cmd_state.state.pending) {
+            s_cmd_state.state.pending = false;
+            copy_state_line(line);
+            s_cmd_state.result = BKL_AT_ACTION_ERROR;
+            wake = true;
+        }
+        xSemaphoreGive(s_state_lock);
+        if (wake) {
+            xSemaphoreGive(s_resp_sem);
+        }
+        dispatch_urc(line);
+        return;
+    }
+
     bool matches = false;
     bkl_at_action_t action;
-
-    /* 模组重启：AT 引擎需要重新探测（ATE0/波特率状态可能已丢失）。 */
-    if (kind == BKL_AT_LINE_URC && strcmp(line, "RDY") == 0) {
-        s_modem_ready = false;
-    }
 
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
     if (!s_cmd_state.state.pending) {
@@ -150,10 +188,14 @@ static void handle_line(const char *line)
     } else if (action == BKL_AT_ACTION_ERROR) {
         copy_state_line(line);
         s_cmd_state.result = action;
+    } else if (action == BKL_AT_ACTION_NO_MATCH) {
+        s_cmd_state.line[0] = '\0';
+        s_cmd_state.result = action;
     }
     xSemaphoreGive(s_state_lock);
 
-    if (action == BKL_AT_ACTION_COMPLETE || action == BKL_AT_ACTION_ERROR) {
+    if (action == BKL_AT_ACTION_COMPLETE || action == BKL_AT_ACTION_ERROR ||
+        action == BKL_AT_ACTION_NO_MATCH) {
         xSemaphoreGive(s_resp_sem);
     } else if (action == BKL_AT_ACTION_URC) {
         dispatch_urc(line);
@@ -170,6 +212,15 @@ static void reader_task(void *arg)
 
     for (;;) {
         int n = uart_read_bytes(s_uart_num, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
+
+        taskENTER_CRITICAL(&s_acc_lock);
+        bool reset = s_acc_reset_req;
+        s_acc_reset_req = false;
+        taskEXIT_CRITICAL(&s_acc_lock);
+        if (reset) {
+            bkl_at_line_acc_reset(&acc);
+        }
+
         if (n > 0 && s_log_rx) {
             char hex[3 * 16 + 1];
             int hn = n > 16 ? 16 : n;
@@ -178,21 +229,20 @@ static void reader_task(void *arg)
             }
             ESP_LOGI(TAG, "RX %d 字节: %s", n, hex);
         }
-        for (int i = 0; i < n; i++) {
-            taskENTER_CRITICAL(&s_acc_lock);
-            bool reset = s_acc_reset_req;
-            s_acc_reset_req = false;
-            taskEXIT_CRITICAL(&s_acc_lock);
-            if (reset) {
-                bkl_at_line_acc_reset(&acc);
-            }
 
+        for (int i = 0; i < n; i++) {
             char c = (char)chunk[i];
             if (c == '>') {
+                bool prompt = false;
                 xSemaphoreTake(s_prompt_lock, portMAX_DELAY);
-                bool prompt = s_prompt_armed;
+                if (s_prompt_armed && s_prompt_prefix[0] == '\0') {
+                    s_prompt_armed = false;
+                    s_prompt_failed = false;
+                    prompt = true;
+                }
                 xSemaphoreGive(s_prompt_lock);
                 if (prompt) {
+                    bkl_at_line_acc_reset(&acc);
                     xSemaphoreGive(s_prompt_sem);
                     continue;
                 }
@@ -200,15 +250,37 @@ static void reader_task(void *arg)
 
             int r = bkl_at_line_acc_feed(&acc, c, line, sizeof(line));
             if (r == 1) {
-                if (s_log_rx) {
+                if (s_log_rx && strstr(line, "QMTCONN") == NULL) {
                     ESP_LOGI(TAG, "RX: %s", line);
                 }
+
+                bool prompt_ok = false;
+                bool prompt_err = false;
+                bool is_rdy = bkl_at_is_rdy(line);
+                bkl_at_line_kind_t kind = bkl_at_classify_line(line, NULL);
+
                 xSemaphoreTake(s_prompt_lock, portMAX_DELAY);
-                bool prompt = s_prompt_armed && s_prompt_prefix[0] != '\0' &&
-                              line_matches(line, s_prompt_prefix);
+                if (s_prompt_armed) {
+                    if (s_prompt_prefix[0] != '\0' && line_matches(line, s_prompt_prefix)) {
+                        s_prompt_armed = false;
+                        s_prompt_failed = false;
+                        prompt_ok = true;
+                    } else if (kind == BKL_AT_LINE_ERROR || is_rdy) {
+                        s_prompt_armed = false;
+                        s_prompt_failed = true;
+                        copy_out(s_prompt_err_line, sizeof(s_prompt_err_line), line);
+                        prompt_err = true;
+                    }
+                }
                 xSemaphoreGive(s_prompt_lock);
-                if (prompt) {
+
+                if (prompt_ok) {
                     xSemaphoreGive(s_prompt_sem);
+                } else if (prompt_err) {
+                    xSemaphoreGive(s_prompt_sem);
+                    if (is_rdy) {
+                        handle_line(line);
+                    }
                 } else {
                     handle_line(line);
                 }
@@ -253,7 +325,7 @@ static esp_err_t send_cmd(const char *cmd)
     return err;
 }
 
-static void begin_command(const char *expect_prefix)
+static void begin_command(const char *expect_prefix, bool allow_urc_after_ok)
 {
     bool expect_ok = expect_prefix == NULL || expect_prefix[0] == '\0' ||
                      strcmp(expect_prefix, "OK") == 0;
@@ -263,7 +335,11 @@ static void begin_command(const char *expect_prefix)
     s_cmd_state.line[0] = '\0';
     s_cmd_state.result = BKL_AT_ACTION_IGNORE;
     s_stale_prefix[0] = '\0';
-    bkl_at_state_begin(&s_cmd_state.state, expect_ok);
+    if (expect_ok || allow_urc_after_ok) {
+        bkl_at_state_begin(&s_cmd_state.state, expect_ok);
+    } else {
+        bkl_at_state_begin_sync(&s_cmd_state.state);
+    }
     xSemaphoreGive(s_state_lock);
 }
 
@@ -285,16 +361,21 @@ static void abort_command(void)
     xSemaphoreGive(s_state_lock);
 }
 
-static esp_err_t wait_result(uint32_t timeout_ms, char *out, size_t out_cap)
+static esp_err_t wait_result(uint32_t timeout_ms, char *out, size_t out_cap, bool *ok_seen_out)
 {
     TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    if (ok_seen_out != NULL) {
+        *ok_seen_out = false;
+    }
 
     for (;;) {
         TickType_t remaining = deadline - xTaskGetTickCount();
-        if ((int32_t)remaining <= 0) {
-            return ESP_ERR_TIMEOUT;
-        }
-        if (xSemaphoreTake(s_resp_sem, remaining) != pdTRUE) {
+        if ((int32_t)remaining <= 0 || xSemaphoreTake(s_resp_sem, remaining) != pdTRUE) {
+            if (ok_seen_out != NULL) {
+                xSemaphoreTake(s_state_lock, portMAX_DELAY);
+                *ok_seen_out = s_cmd_state.state.ok_seen;
+                xSemaphoreGive(s_state_lock);
+            }
             return ESP_ERR_TIMEOUT;
         }
 
@@ -303,54 +384,162 @@ static esp_err_t wait_result(uint32_t timeout_ms, char *out, size_t out_cap)
         xSemaphoreTake(s_state_lock, portMAX_DELAY);
         result = s_cmd_state.result;
         memcpy(line, s_cmd_state.line, sizeof(line));
-        if (result == BKL_AT_ACTION_COMPLETE || result == BKL_AT_ACTION_ERROR) {
+        if (result == BKL_AT_ACTION_COMPLETE || result == BKL_AT_ACTION_ERROR ||
+            result == BKL_AT_ACTION_NO_MATCH) {
             s_cmd_state.expect_prefix = NULL;
         }
         xSemaphoreGive(s_state_lock);
 
-        if (result != BKL_AT_ACTION_COMPLETE && result != BKL_AT_ACTION_ERROR) {
+        if (result != BKL_AT_ACTION_COMPLETE && result != BKL_AT_ACTION_ERROR &&
+            result != BKL_AT_ACTION_NO_MATCH) {
             continue; /* 迟到/伪信号，继续等 */
         }
-        if (out != NULL && out_cap > 0) {
-            size_t n = strlen(line);
-            if (n >= out_cap) {
-                n = out_cap - 1;
-            }
-            memcpy(out, line, n);
-            out[n] = '\0';
-        }
+        copy_out(out, out_cap, line);
         if (result == BKL_AT_ACTION_COMPLETE) {
-            s_modem_ready = true;
             return ESP_OK;
+        }
+        if (result == BKL_AT_ACTION_NO_MATCH) {
+            return ESP_ERR_NOT_FOUND;
         }
         return ESP_ERR_INVALID_RESPONSE;
     }
 }
 
+static esp_err_t cmd_internal(const char *cmd, const char *expect_prefix,
+                              char *out, size_t out_cap, uint32_t timeout_ms,
+                              bool allow_urc_after_ok, int attempts,
+                              bool retry_on_error, bool log_rx)
+{
+    if (cmd == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_uart_ready || s_cmd_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_cmd_lock, lock_wait_ticks(timeout_ms)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (log_rx) {
+        s_log_rx = true;
+    }
+
+    esp_err_t result = ESP_ERR_TIMEOUT;
+    bool ok_seen = false;
+    TickType_t start = xTaskGetTickCount();
+
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) {
+        }
+        begin_command(expect_prefix, allow_urc_after_ok);
+
+        if (attempt > 0) {
+            /* 只复位累加器；uart_flush_input 与读任务争用 rx_mux，可能挂死。 */
+            request_acc_reset();
+        }
+
+        if (log_rx) {
+            ESP_LOGI(TAG, "TX(第 %d 次): %s", attempt + 1, redacted_cmd(cmd));
+        }
+        if (send_cmd(cmd) != ESP_OK) {
+            abort_command();
+            result = ESP_FAIL;
+            break;
+        }
+
+        result = wait_result(timeout_ms, out, out_cap, &ok_seen);
+        if (result == ESP_OK || result == ESP_ERR_NOT_FOUND) {
+            break;
+        }
+        if (result == ESP_ERR_INVALID_RESPONSE && !retry_on_error) {
+            break;
+        }
+        if (result == ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "AT 超时: %s（第 %d 次）", redacted_cmd(cmd), attempt + 1);
+            abort_command();
+        }
+    }
+
+    if (result == ESP_ERR_TIMEOUT) {
+        abort_command();
+        request_acc_reset();
+    }
+
+    if (log_rx) {
+        s_log_rx = false;
+    }
+    xSemaphoreGive(s_cmd_lock);
+
+    if (result != ESP_OK && result != ESP_ERR_NOT_FOUND) {
+        /* 只有在模组连 OK 都没回时才判定 UART 链路断开；
+         * 异步 URC 命令已收到 OK 仅表示网络侧超时，不应清掉 UART 就绪状态。 */
+        if (result == ESP_ERR_TIMEOUT && !ok_seen) {
+            s_modem_ready = false;
+        }
+        ESP_LOGW(TAG, "AT 命令失败: %s -> %s (%lu ms)", redacted_cmd(cmd), esp_err_to_name(result),
+                 (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
+    }
+    return result;
+}
+
+static esp_err_t probe_modem(void)
+{
+    /* 上电毛刺可能在模组缓冲留下残字节导致第一次 AT 回 ERROR，探测阶段允许重试。 */
+    esp_err_t err = cmd_internal("AT", "OK", NULL, 0, BKL_AT_PROBE_TIMEOUT_MS,
+                                 false, BKL_AT_PROBE_ATTEMPTS, true, true);
+    if (err != ESP_OK) {
+        s_modem_ready = false;
+        return err;
+    }
+    err = cmd_internal("ATE0", "OK", NULL, 0, BKL_AT_PROBE_TIMEOUT_MS,
+                       false, 2, false, false);
+    if (err != ESP_OK) {
+        s_modem_ready = false;
+        ESP_LOGW(TAG, "ATE0 关闭回显失败（%s）", esp_err_to_name(err));
+        return err;
+    }
+    /* EC800M 默认 urcport 为 "usbat"，插 USB 或部分出厂配置下 +QMTSTAT/RDY
+     * 不会发到主串口；强制路由到 uart1 保证 ESP32 能及时感知掉线与重启。 */
+    if (cmd_internal("AT+QURCCFG=\"urcport\",\"uart1\"", "OK", NULL, 0,
+                     BKL_AT_PROBE_TIMEOUT_MS, false, 1, false, false) != ESP_OK) {
+        ESP_LOGW(TAG, "配置 URC 端口为 uart1 失败（忽略并继续）");
+    }
+    s_modem_ready = true;
+    return ESP_OK;
+}
+
 esp_err_t bkl_at_init(int uart_num, int tx_gpio, int rx_gpio, int baud)
 {
-    if (uart_num < 0 || baud <= 0) {
+    if (uart_num < 0 || uart_num >= UART_NUM_MAX ||
+        tx_gpio < 0 || rx_gpio < 0 || baud <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_uart_ready) {
         if (s_modem_ready) {
             return ESP_OK;
         }
-        s_log_rx = true;
-        esp_err_t err = bkl_at_cmd("AT", "OK", NULL, 0, BKL_AT_PROBE_TIMEOUT_MS);
+        esp_err_t err = probe_modem();
         if (err == ESP_OK) {
-            (void)bkl_at_cmd("ATE0", "OK", NULL, 0, BKL_AT_PROBE_TIMEOUT_MS);
             ESP_LOGI(TAG, "AT ready（重试成功）");
         }
-        s_log_rx = false;
         return err;
     }
 
-    s_cmd_lock = xSemaphoreCreateMutex();
-    s_state_lock = xSemaphoreCreateMutex();
-    s_resp_sem = xSemaphoreCreateBinary();
-    s_prompt_lock = xSemaphoreCreateMutex();
-    s_prompt_sem = xSemaphoreCreateBinary();
+    if (s_cmd_lock == NULL) {
+        s_cmd_lock = xSemaphoreCreateMutex();
+    }
+    if (s_state_lock == NULL) {
+        s_state_lock = xSemaphoreCreateMutex();
+    }
+    if (s_resp_sem == NULL) {
+        s_resp_sem = xSemaphoreCreateBinary();
+    }
+    if (s_prompt_lock == NULL) {
+        s_prompt_lock = xSemaphoreCreateMutex();
+    }
+    if (s_prompt_sem == NULL) {
+        s_prompt_sem = xSemaphoreCreateBinary();
+    }
     if (s_cmd_lock == NULL || s_state_lock == NULL || s_resp_sem == NULL ||
         s_prompt_lock == NULL || s_prompt_sem == NULL) {
         ESP_LOGE(TAG, "无法创建 AT 引擎同步对象");
@@ -383,128 +572,48 @@ esp_err_t bkl_at_init(int uart_num, int tx_gpio, int rx_gpio, int baud)
         return err;
     }
 
+    /* 读任务启动前清一次 RX FIFO，丢弃复位毛刺字节。 */
+    (void)uart_flush_input(uart_num);
     s_uart_num = uart_num;
-
-    /* 内部自环：验证 UART 驱动收发链路，不依赖外部接线。 */
-    {
-        static const char msg[] = "BKL-UART-LOOP\r\n";
-        uint8_t echo[64];
-        (void)uart_set_loop_back(uart_num, true);
-        (void)uart_write_bytes(uart_num, msg, sizeof(msg) - 1);
-        (void)uart_wait_tx_done(uart_num, pdMS_TO_TICKS(200));
-        int rn = uart_read_bytes(uart_num, echo, sizeof(echo), pdMS_TO_TICKS(300));
-        (void)uart_set_loop_back(uart_num, false);
-        ESP_LOGI(TAG, "UART 内部自环：发送 %d 字节，收到 %d 字节",
-                 (int)(sizeof(msg) - 1), rn);
-        if (rn > 0) {
-            ESP_LOGI(TAG, "自环回显: %.*s", rn, (const char *)echo);
-        }
-    }
-
-    /* 自环测试的字节也会送到模组（TX 引脚已路由），先等它可能的 ERROR
-     * 到达并丢弃，避免污染随后的 AT 探测。 */
-    vTaskDelay(pdMS_TO_TICKS(80));
-    {
-        uint8_t sink[64];
-        while (uart_read_bytes(uart_num, sink, sizeof(sink), 0) > 0) {
-        }
-    }
 
     if (xTaskCreate(reader_task, "bkl_at_rx", 4096, NULL, 10, NULL) != pdPASS) {
         ESP_LOGE(TAG, "无法创建 AT 读任务");
+        (void)uart_driver_delete(uart_num);
+        s_uart_num = -1;
         return ESP_ERR_NO_MEM;
     }
     s_uart_ready = true;
 
-    s_log_rx = true;
-    err = bkl_at_cmd("AT", "OK", NULL, 0, BKL_AT_PROBE_TIMEOUT_MS);
+    err = probe_modem();
     if (err != ESP_OK) {
-        s_log_rx = false;
-        ESP_LOGW(TAG, "模组无应答（%s），UART 已就绪，可稍后重试", esp_err_to_name(err));
+        ESP_LOGW(TAG, "模组无应答（%s，uart=%d tx=%d rx=%d baud=%d），UART 已就绪，可稍后重试",
+                 esp_err_to_name(err), uart_num, tx_gpio, rx_gpio, baud);
         return err;
     }
-    (void)bkl_at_cmd("ATE0", "OK", NULL, 0, BKL_AT_PROBE_TIMEOUT_MS);
-    s_log_rx = false;
 
     ESP_LOGI(TAG, "AT ready (uart=%d tx=%d rx=%d baud=%d)", uart_num, tx_gpio, rx_gpio, baud);
     return ESP_OK;
 }
 
-static esp_err_t cmd_internal(const char *cmd, const char *expect_prefix,
-                              char *out, size_t out_cap, uint32_t timeout_ms,
-                              int attempts)
-{
-    if (cmd == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!s_uart_ready || s_cmd_lock == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(timeout_ms + 1000)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    esp_err_t result = ESP_ERR_TIMEOUT;
-    TickType_t start = xTaskGetTickCount();
-
-    for (int attempt = 0; attempt < attempts; attempt++) {
-        while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) {
-        }
-        begin_command(expect_prefix);
-
-        if (attempt > 0) {
-            /* 只复位累加器；uart_flush_input 与读任务争用 rx_mux，可能挂死。 */
-            request_acc_reset();
-        }
-
-        if (s_log_rx) {
-            ESP_LOGI(TAG, "TX(第 %d 次): %s", attempt + 1, redacted_cmd(cmd));
-        }
-        if (send_cmd(cmd) != ESP_OK) {
-            abort_command();
-            result = ESP_FAIL;
-            break;
-        }
-        if (s_log_rx) {
-            ESP_LOGI(TAG, "已发送，等待响应");
-        }
-
-        result = wait_result(timeout_ms, out, out_cap);
-        if (result == ESP_OK || result == ESP_ERR_INVALID_RESPONSE) {
-            break;
-        }
-        ESP_LOGW(TAG, "AT 超时: %s（第 %d 次）", redacted_cmd(cmd), attempt + 1);
-        abort_command();
-    }
-
-    if (result == ESP_ERR_TIMEOUT) {
-        abort_command();
-        request_acc_reset();
-    }
-
-    xSemaphoreGive(s_cmd_lock);
-
-    if (result != ESP_OK) {
-        /* 超时多半是链路掉了：清掉 ready，让 connect_task 重新走探测。 */
-        if (result == ESP_ERR_TIMEOUT) {
-            s_modem_ready = false;
-        }
-        ESP_LOGW(TAG, "AT 命令失败: %s -> %s (%lu ms)", redacted_cmd(cmd), esp_err_to_name(result),
-                 (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
-    }
-    return result;
-}
-
 esp_err_t bkl_at_cmd(const char *cmd, const char *expect_prefix,
                      char *out, size_t out_cap, uint32_t timeout_ms)
 {
-    return cmd_internal(cmd, expect_prefix, out, out_cap, timeout_ms, 2);
+    return cmd_internal(cmd, expect_prefix, out, out_cap, timeout_ms, false, 2, false, false);
 }
 
 esp_err_t bkl_at_cmd_once(const char *cmd, const char *expect_prefix,
                           char *out, size_t out_cap, uint32_t timeout_ms)
 {
-    return cmd_internal(cmd, expect_prefix, out, out_cap, timeout_ms, 1);
+    return cmd_internal(cmd, expect_prefix, out, out_cap, timeout_ms, false, 1, false, false);
+}
+
+esp_err_t bkl_at_cmd_urc(const char *cmd, const char *expect_urc,
+                         char *out, size_t out_cap, uint32_t timeout_ms)
+{
+    if (expect_urc == NULL || expect_urc[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return cmd_internal(cmd, expect_urc, out, out_cap, timeout_ms, true, 1, false, false);
 }
 
 esp_err_t bkl_at_expect(const char *expect_prefix, char *out, size_t out_cap,
@@ -516,14 +625,15 @@ esp_err_t bkl_at_expect(const char *expect_prefix, char *out, size_t out_cap,
     if (!s_uart_ready || s_cmd_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(timeout_ms + 1000)) != pdTRUE) {
+    if (xSemaphoreTake(s_cmd_lock, lock_wait_ticks(timeout_ms)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
 
     while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) {
     }
-    begin_command(expect_prefix);
-    esp_err_t result = wait_result(timeout_ms, out, out_cap);
+    begin_command(expect_prefix, true);
+    bool ok_seen = false;
+    esp_err_t result = wait_result(timeout_ms, out, out_cap, &ok_seen);
     if (result == ESP_ERR_TIMEOUT) {
         abort_command();
     }
@@ -543,7 +653,7 @@ esp_err_t bkl_at_upload(const char *cmd, const char *prompt_line,
     if (!s_uart_ready || s_cmd_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(timeout_ms + 1000)) != pdTRUE) {
+    if (xSemaphoreTake(s_cmd_lock, lock_wait_ticks(timeout_ms)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
 
@@ -561,6 +671,8 @@ esp_err_t bkl_at_upload(const char *cmd, const char *prompt_line,
         memcpy(s_prompt_prefix, prompt_line, n);
     }
     s_prompt_prefix[n] = '\0';
+    s_prompt_err_line[0] = '\0';
+    s_prompt_failed = false;
     s_prompt_armed = true;
     xSemaphoreGive(s_prompt_lock);
 
@@ -578,17 +690,32 @@ esp_err_t bkl_at_upload(const char *cmd, const char *prompt_line,
         s_prompt_armed = false;
         xSemaphoreGive(s_prompt_lock);
         request_acc_reset();
+        s_modem_ready = false;
         xSemaphoreGive(s_cmd_lock);
         ESP_LOGW(TAG, "两段式命令等提示符超时: %s", redacted_cmd(cmd));
         return ESP_ERR_TIMEOUT;
     }
 
+    bool prompt_failed = false;
+    char prompt_err[BKL_AT_LINE_MAX];
+    prompt_err[0] = '\0';
     xSemaphoreTake(s_prompt_lock, portMAX_DELAY);
     s_prompt_armed = false;
+    prompt_failed = s_prompt_failed;
+    if (prompt_failed) {
+        memcpy(prompt_err, s_prompt_err_line, sizeof(prompt_err));
+    }
     xSemaphoreGive(s_prompt_lock);
 
+    if (prompt_failed) {
+        copy_out(out, out_cap, prompt_err);
+        xSemaphoreGive(s_cmd_lock);
+        ESP_LOGW(TAG, "两段式命令被模组拒绝: %s -> %s", redacted_cmd(cmd), prompt_err);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
     /* 先进入等待态再写载荷：回执可能很快，不能让它落在 pending 之前。 */
-    begin_command(expect_final);
+    begin_command(expect_final, true);
     result = write_raw(data, len);
     if (result != ESP_OK) {
         abort_command();
@@ -596,10 +723,16 @@ esp_err_t bkl_at_upload(const char *cmd, const char *prompt_line,
         return result;
     }
 
-    result = wait_result(timeout_ms, out, out_cap);
+    bool ok_seen = false;
+    result = wait_result(timeout_ms, out, out_cap, &ok_seen);
     if (result == ESP_ERR_TIMEOUT) {
         abort_command();
         request_acc_reset();
+        if (!ok_seen) {
+            s_modem_ready = false;
+        }
+        ESP_LOGW(TAG, "两段式命令等回执超时: %s (ok_seen=%d)",
+                 redacted_cmd(cmd), ok_seen ? 1 : 0);
     }
     xSemaphoreGive(s_cmd_lock);
     return result;

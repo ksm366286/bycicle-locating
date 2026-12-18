@@ -3,13 +3,15 @@
 # ASCII only on purpose: this file is shipped through the raw REPL, and
 # non-ASCII bytes can get mangled by the serial link.
 #
-# Edit the pin numbers below to match your actual wiring.
+# PIN must match your actual wiring; verified 2026-12-18 as TX=16, RX=17
+# (ESP32 GPIO16 -> EC800M RX, EC800M TX -> ESP32 GPIO17; matches firmware Kconfig).
+# Never set TX_PIN=17 when EC800M TX is wired to GPIO17 (output contention risk).
 
 import machine
 import time
 
-TX_PIN = 17
-RX_PIN = 16
+TX_PIN = 16
+RX_PIN = 17
 BAUD = 115200
 CTRL_POWER_PIN = None   # set to e.g. 15 if PWRKEY is wired to a GPIO
 

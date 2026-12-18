@@ -135,7 +135,7 @@ int bkl_time_epoch_utc(int year, int month, int day, int hour, int minute, int s
     return 0;
 }
 
-static int parse_datetime(const char *line, int64_t *epoch_s)
+static int parse_datetime(const char *line, bool is_local_time, int64_t *epoch_s)
 {
     if (line == NULL || epoch_s == NULL) {
         return -1;
@@ -178,8 +178,10 @@ static int parse_datetime(const char *line, int64_t *epoch_s)
     }
 
     int64_t epoch = days_from_civil(year, month, day) * 86400 +
-                    (int64_t)hour * 3600 + (int64_t)minute * 60 + second -
-                    (int64_t)tz_quarters * 900;
+                    (int64_t)hour * 3600 + (int64_t)minute * 60 + second;
+    if (is_local_time) {
+        epoch -= (int64_t)tz_quarters * 900;
+    }
     if (!bkl_time_is_valid(epoch)) {
         return -1;
     }
@@ -190,12 +192,12 @@ static int parse_datetime(const char *line, int64_t *epoch_s)
 
 int bkl_time_parse_qlts(const char *line, int64_t *epoch_s)
 {
-    return parse_datetime(line, epoch_s);
+    return parse_datetime(line, true, epoch_s);
 }
 
 int bkl_time_parse_cclk(const char *line, int64_t *epoch_s)
 {
-    return parse_datetime(line, epoch_s);
+    return parse_datetime(line, false, epoch_s);
 }
 
 int bkl_time_format_cclk(int64_t epoch_s, char *out, size_t out_cap)

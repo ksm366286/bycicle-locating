@@ -57,5 +57,5 @@ python -m unittest scripts/test_provision.py -v
 
 ## 注意
 
-`at-probe.py` 里的 `TX_PIN` / `RX_PIN` 必须与实际接线一致（当前实测为 17/16）。
+`at-probe.py` 与 `net-probe.py` 里的 `TX_PIN` / `RX_PIN` 必须与实际接线一致（当前实测为 TX=16、RX=17，与固件 `CONFIG_BKL_MODEM_TX_GPIO` / `RX_GPIO` 默认值一致；切勿在模组 TX 接 GPIO17 时将 `TX_PIN` 设为 17 以免输出争用）。
 烧写 ESP-IDF 固件会覆盖板上的 MicroPython，这些脚本届时只能用于串口日志查看。

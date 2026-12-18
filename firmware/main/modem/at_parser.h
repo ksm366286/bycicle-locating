@@ -12,11 +12,14 @@
 typedef enum {
     BKL_AT_LINE_OTHER = 0, /* echo、空行、未知负载 */
     BKL_AT_LINE_OK,
-    BKL_AT_LINE_ERROR,     /* ERROR 或 +CME ERROR */
-    BKL_AT_LINE_URC,       /* 以 + 开头的 URC/匹配响应 */
+    BKL_AT_LINE_ERROR,     /* ERROR、+CME ERROR 或 +CMS ERROR */
+    BKL_AT_LINE_URC,       /* 以 + 开头的 URC/匹配响应，或 RDY */
 } bkl_at_line_kind_t;
 
 bkl_at_line_kind_t bkl_at_classify_line(const char *line, const char *expect_prefix);
+
+/* 去除首尾空白后是否为 "RDY"（模组启动/复位提示）。 */
+bool bkl_at_is_rdy(const char *line);
 
 /*
  * 增量行组装：UART 读任务按字节喂入，返回完整行（去掉 CR/LF）。
@@ -40,8 +43,11 @@ int bkl_at_line_acc_feed(bkl_at_line_acc_t *acc, char c, char *out, size_t out_c
  * 单条命令的响应状态机（纯函数）。
  *
  * 关键语义：数据行命中（MATCH）后不立即完成，要等终端 OK/ERROR 被消费；
- * 这样下一条命令不会把上一条的 trailing OK 当成自己的完成。OK 先于 URC
- * 的命令（QMTOPEN/QMTCONN）会先记 ok_seen，URC 命中即完成。
+ * 这样下一条命令不会把上一条的 trailing OK 当成自己的完成。
+ *   - 同步查询（bkl_at_state_begin_sync）：数据行在 OK 之前；若收到 OK 时
+ *     仍未命中，说明响应为空，立刻返回 BKL_AT_ACTION_NO_MATCH，不等超时。
+ *   - 异步 URC 命令（bkl_at_state_begin(st, false)）：如 QMTOPEN/QMTCONN，
+ *     先收 OK 记 ok_seen，再等匹配 URC 完成。
  */
 typedef enum {
     BKL_AT_ACTION_IGNORE = 0,
@@ -49,15 +55,18 @@ typedef enum {
     BKL_AT_ACTION_COMPLETE, /* 命令成功；have_match 时用缓存行，否则当前行是 OK */
     BKL_AT_ACTION_ERROR,    /* 命令失败；当前行是错误行 */
     BKL_AT_ACTION_URC,      /* 非本次命令的 URC；交给上层分发 */
+    BKL_AT_ACTION_NO_MATCH, /* 同步查询收到 OK 但无匹配数据行（空响应） */
 } bkl_at_action_t;
 
 typedef struct {
     bool pending;
-    bool expect_ok;   /* 命令只等 OK（expect_prefix 为空或 "OK"） */
-    bool have_match;  /* 已缓存数据行 */
-    bool ok_seen;     /* 数据行之前先收到 OK */
+    bool expect_ok;          /* 命令只等 OK（expect_prefix 为空或 "OK"） */
+    bool allow_urc_after_ok; /* OK 之后仍等待异步 URC（QMTOPEN/QMTCONN/QMTPUB 等） */
+    bool have_match;         /* 已缓存数据行 */
+    bool ok_seen;            /* 数据行之前先收到 OK */
 } bkl_at_cmd_state_t;
 
 void bkl_at_state_begin(bkl_at_cmd_state_t *st, bool expect_ok);
+void bkl_at_state_begin_sync(bkl_at_cmd_state_t *st);
 bkl_at_action_t bkl_at_state_step(bkl_at_cmd_state_t *st, bkl_at_line_kind_t kind,
                                   bool matches_prefix);

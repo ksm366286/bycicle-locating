@@ -7,10 +7,10 @@ ESP32 车载固件，ESP-IDF v5.x（C）。硬件见 [../docs/hardware.md](../do
 > - 纯 C 模块（`app_types` / `proto_encode` / `ringbuf` / `uploader` / `tone_gen`）：✅ 已用
 >   `-std=c11 -Wall -Wextra -Werror` 编译并通过主机单测，见 `test/host/test_core.c`
 >   与 `test/host/test_audio.c`。
-> - **硬件 bring-up（2026-10-30）**：✅ 模组 EC800MCNGB 已通过 UART1 验证——
->   `AT` / `ATI` / `AT+CPIN?` / `AT+CSQ` / `AT+CREG?` / `AT+CGREG?` 全部正常，`AT+QGPS=1` 返回 OK。
->   2026-12-04 起 as-built 引脚为 **TX=GPIO4、RX=GPIO17**（GPIO16 曾误接 5V 已弃用）。
->   详见 `docs/hardware.md` §0。验证时板子跑的是 MicroPython，用的是 `scripts/at-probe.py`。
+> - **硬件 bring-up & 端到端实测**：✅ 模组 EC800MCNGB 已通过 UART1 验证——
+>   `AT` / `ATI` / `AT+CPIN?` / `AT+CSQ` / `AT+CREG?` / `AT+CGREG?` / `AT+QIACT=1` 全部正常，`AT+QGPS=1` 返回 OK。
+>   2026-12-18 实测接线为 **TX=GPIO16、RX=GPIO17**（通过 `CONFIG_BKL_MODEM_TX_GPIO` / `RX_GPIO` 可配；旧板 GPIO16 受损时可改为 TX=4、RX=17），
+>   已在真机上验证 TLS 8883 连接、`willex` 遗嘱断线转离线、URC 路由与自动重连。详见 `docs/hardware.md` §0。
 > - ESP-IDF 部分（`main.c`、`modem/`、`ble/`、`power/`、`audio/audio_out.c`）：✅ 已用
 >   ESP-IDF v5.5.6 `idf.py build` 通过（2026-11-13，本地 `fwbuild/` 产物已链接 `bkl.audio`）；
 >   ✅ 真机已发声（2026-11-20，ESP32-S3 + I²S 模块，启动自检可听到提示音）；

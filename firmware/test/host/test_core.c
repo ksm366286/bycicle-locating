@@ -196,8 +196,13 @@ static void test_encode_status_and_event(void)
 #define TEST_SLOTS 3
 static bkl_point_t g_slots[TEST_SLOTS];
 
+static int g_mem_write_fail = 0;
+
 static int mem_write(void *ctx, uint32_t off, const void *src, size_t len)
 {
+    if (g_mem_write_fail) {
+        return -1;
+    }
     if (off > sizeof(g_slots) || len > sizeof(g_slots) - off) {
         return -1;
     }
@@ -262,14 +267,38 @@ static void test_ringbuf(void)
     CHECK(bkl_ringbuf_commit(&rb, 99) == 0);
     CHECK(bkl_ringbuf_count(&rb) == 0);
 
-    /* 元数据损坏时恢复失败并按空缓冲处理 */
+    /* 元数据损坏或不自洽时恢复失败并按空缓冲处理 */
     CHECK(bkl_ringbuf_restore(&rb, 99, 0, 0, 0) == -1);
     CHECK(bkl_ringbuf_count(&rb) == 0);
+    CHECK(bkl_ringbuf_restore(&rb, 2, 0, 1, 0) == -1);
+    CHECK(bkl_ringbuf_count(&rb) == 0);
+    CHECK(bkl_ringbuf_restore(&rb, 1, 0, 1, 5) == 0);
+    uint32_t stat_count = 0;
+    uint32_t stat_dropped = 0;
+    bkl_ringbuf_stats(&rb, &stat_count, &stat_dropped);
+    CHECK(stat_count == 1 && stat_dropped == 5);
 
-    /* 容量不是记录大小整数倍时拒绝初始化 */
+    /* 满缓冲且底层写失败时不得提前丢弃最旧记录或误增 dropped */
+    CHECK(bkl_ringbuf_init(&rb, &io, sizeof(bkl_point_t)) == 0);
+    for (uint32_t i = 1; i <= TEST_SLOTS; i++) {
+        push_point(&rb, i);
+    }
+    g_mem_write_fail = 1;
+    bkl_point_t fail_pt;
+    memset(&fail_pt, 0, sizeof(fail_pt));
+    fail_pt.seq = 99;
+    fail_pt.fix = BKL_FIX_3D;
+    CHECK(bkl_ringbuf_push(&rb, &fail_pt) == -1);
+    g_mem_write_fail = 0;
+    bkl_ringbuf_stats(&rb, &stat_count, &stat_dropped);
+    CHECK(stat_count == TEST_SLOTS && stat_dropped == 0);
+    CHECK(bkl_ringbuf_peek(&rb, 0, &out) == 0 && out.seq == 1);
+
+    /* 容量不是记录大小整数倍或 record_size 小于结构体时拒绝初始化 */
     bkl_ringbuf_io_t bad = io;
     bad.capacity = sizeof(g_slots) - 1;
     CHECK(bkl_ringbuf_init(&rb, &bad, sizeof(bkl_point_t)) == -1);
+    CHECK(bkl_ringbuf_init(&rb, &io, 1) == -1);
 }
 
 /* ---------- 上报状态机 ---------- */

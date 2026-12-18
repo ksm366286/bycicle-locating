@@ -41,6 +41,9 @@ static char s_topic_telemetry[64];
 static char s_topic_status[64];
 static char s_scratch[4096];
 static char s_status_scratch[512];
+static char s_will_scratch[512];
+static size_t s_will_len;
+static bool s_will_valid;
 static volatile bool s_gps_fix;
 
 /* --- RAM 版存储后端 --- */
@@ -165,21 +168,37 @@ static esp_err_t publish_status(bool online)
 /* 上次成功发布 status{online:true} 的时间；断线或发布失败后归零。 */
 static int64_t s_last_status_s;
 
+#define BKL_MQTT_RETRY_MIN_MS 5000
+#define BKL_MQTT_RETRY_MAX_MS 30000
+
 static void connect_task(void *arg)
 {
     (void)arg;
+    uint32_t retry_ms = BKL_MQTT_RETRY_MIN_MS;
+    int64_t last_probe_s = 0;
+
     for (;;) {
         if (!bkl_mqtt_connected()) {
             s_last_status_s = 0;
-            if (!bkl_at_ready() && bkl_at_init(1, 4, 17, 115200) != ESP_OK) {
-                ESP_LOGW(TAG, "模组仍无应答，稍后重试");
+            last_probe_s = 0;
+            bool attempt_ok = false;
+            if (!bkl_at_ready() &&
+                bkl_at_init(CONFIG_BKL_MODEM_UART_NUM, CONFIG_BKL_MODEM_TX_GPIO,
+                            CONFIG_BKL_MODEM_RX_GPIO, CONFIG_BKL_MODEM_BAUD) != ESP_OK) {
+                ESP_LOGW(TAG, "模组仍无应答，%lu ms 后重试", (unsigned long)retry_ms);
             } else if (bkl_time_now_s() == 0 && bkl_time_sync(90000) != ESP_OK) {
                 ESP_LOGW(TAG, "时间无效，暂不连接 MQTT");
             } else {
-                /* 遗嘱的 ts 是连接时刻；生成失败就不建连，否则异常断电后无法转离线。 */
-                size_t will_len = 0;
-                esp_err_t werr = build_status_payload(false, s_status_scratch,
-                                                      sizeof(s_status_scratch), &will_len);
+                /* 遗嘱在多次建连失败间复用，避免离线时每轮重试都写 NVS 并消耗 seq；
+                 * 每次真正建连成功后清掉缓存，下次掉线重连再分配新 seq 与时间戳。 */
+                esp_err_t werr = ESP_OK;
+                if (!s_will_valid) {
+                    werr = build_status_payload(false, s_will_scratch,
+                                                sizeof(s_will_scratch), &s_will_len);
+                    if (werr == ESP_OK) {
+                        s_will_valid = true;
+                    }
+                }
                 if (werr != ESP_OK) {
                     ESP_LOGW(TAG, "无法生成遗嘱载荷（%s），稍后重试",
                              esp_err_to_name(werr));
@@ -192,23 +211,42 @@ static void connect_task(void *arg)
                         .password = s_cfg.mqtt_pass,
                         .use_tls = true,
                         .will_topic = s_topic_status,
-                        .will_payload = s_status_scratch,
-                        .will_payload_len = will_len,
+                        .will_payload = s_will_scratch,
+                        .will_payload_len = s_will_len,
                     };
                     esp_err_t err = bkl_mqtt_connect(&cfg);
                     if (err == ESP_OK) {
+                        s_will_valid = false;
+                        attempt_ok = true;
+                        retry_ms = BKL_MQTT_RETRY_MIN_MS;
+                        last_probe_s = bkl_time_now_s();
                         if (publish_status(true) == ESP_OK) {
                             s_last_status_s = bkl_time_now_s();
                         }
                     } else {
-                        ESP_LOGW(TAG, "MQTT 连接失败（%s），稍后重试",
-                                 esp_err_to_name(err));
+                        ESP_LOGW(TAG, "MQTT 连接失败（%s），%lu ms 后重试",
+                                 esp_err_to_name(err), (unsigned long)retry_ms);
                     }
                 }
             }
+            if (!attempt_ok) {
+                vTaskDelay(pdMS_TO_TICKS(retry_ms));
+                retry_ms = retry_ms < BKL_MQTT_RETRY_MAX_MS / 2
+                               ? retry_ms * 2
+                               : BKL_MQTT_RETRY_MAX_MS;
+                continue;
+            }
         } else {
-            /* protocol.md §6：status retained，上线即发，之后每 5 分钟刷新。 */
+            retry_ms = BKL_MQTT_RETRY_MIN_MS;
             int64_t now_s = bkl_time_now_s();
+            /* 每 30 s 巡检一次 AT+QMTCONN?，防止 URC 丢失造成长期假在线。 */
+            if (now_s > 0 && (last_probe_s == 0 || now_s - last_probe_s >= 30)) {
+                last_probe_s = now_s;
+                if (!bkl_mqtt_check_alive()) {
+                    continue;
+                }
+            }
+            /* protocol.md §6：status retained，上线即发，之后每 5 分钟刷新。 */
             if (now_s > 0 &&
                 (s_last_status_s == 0 || now_s - s_last_status_s >= 300)) {
                 if (publish_status(true) == ESP_OK) {
@@ -216,9 +254,8 @@ static void connect_task(void *arg)
                 }
             }
         }
-        /* 未连接时更频繁地重试，模组短暂醒来的窗口更容易被抓住；
-         * 已连接时用 10 s 粒度，保证 5 分钟刷新不会拖过久。 */
-        vTaskDelay(pdMS_TO_TICKS(bkl_mqtt_connected() ? 10000 : 5000));
+        /* 已连接时用 10 s 粒度，保证 30 s 巡检与 5 分钟刷新不会拖过久。 */
+        vTaskDelay(pdMS_TO_TICKS(10000));
     }
 }
 
@@ -227,6 +264,11 @@ static void sample_task(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS((uint32_t)CONFIG_BKL_SAMPLE_INTERVAL_S * 1000));
+
+        if (!bkl_at_ready()) {
+            s_gps_fix = false;
+            continue;
+        }
 
         bkl_gnss_fix_t fix;
         esp_err_t err = bkl_gnss_read(&fix);
@@ -250,7 +292,7 @@ static void sample_task(void *arg)
         }
         p.seq = seq;
         if (bkl_ringbuf_push(&s_ring, &p) != 0) {
-            ESP_LOGW(TAG, "ringbuf 满，丢弃 seq=%u", (unsigned)seq);
+            ESP_LOGW(TAG, "ringbuf 写入失败，丢弃 seq=%u", (unsigned)seq);
         }
     }
 }
@@ -327,9 +369,14 @@ void app_main(void)
     bkl_dev_config_t dev_cfg;
     esp_err_t cfg_err = bkl_dev_config_load(&dev_cfg);
     if (cfg_err != ESP_OK) {
-        ESP_LOGE(TAG, "NVS 设备配置缺失或不完整（%s），请先运行 scripts/provision-device.py",
-                 esp_err_to_name(cfg_err));
-        return;
+        /* 重刷 MicroPython 等操作会清空 NVS；持续提示，避免晚开串口监视器看到一片空白。 */
+        for (;;) {
+            ESP_LOGE(TAG,
+                     "NVS 设备配置缺失或不完整（%s），请先运行 scripts/provision-device.py "
+                     "并烧录到 0x9000",
+                     esp_err_to_name(cfg_err));
+            vTaskDelay(pdMS_TO_TICKS(10000));
+        }
     }
     s_cfg = dev_cfg;
 
@@ -386,10 +433,12 @@ void app_main(void)
     if (bkl_power_init() != ESP_OK) {
         ESP_LOGW(TAG, "电源管理未就绪");
     }
-    if (bkl_at_init(1, 4, 17, 115200) != ESP_OK) {
-        ESP_LOGW(TAG, "AT 引擎未就绪（无法连接模组）");
-    }
-    if (bkl_gnss_init() != ESP_OK) {
+    if (bkl_at_init(CONFIG_BKL_MODEM_UART_NUM, CONFIG_BKL_MODEM_TX_GPIO,
+                    CONFIG_BKL_MODEM_RX_GPIO, CONFIG_BKL_MODEM_BAUD) != ESP_OK) {
+        ESP_LOGW(TAG, "AT 引擎未就绪（无法连接模组，uart=%d tx=%d rx=%d baud=%d）",
+                 CONFIG_BKL_MODEM_UART_NUM, CONFIG_BKL_MODEM_TX_GPIO,
+                 CONFIG_BKL_MODEM_RX_GPIO, CONFIG_BKL_MODEM_BAUD);
+    } else if (bkl_gnss_init() != ESP_OK) {
         ESP_LOGW(TAG, "GNSS 未就绪");
     }
     bkl_ble_identity_t ble_id = {
@@ -433,17 +482,23 @@ void app_main(void)
 
     ESP_LOGI(TAG, "任务已启动：MQTT 连接 / GNSS 采样 / 批量上报");
 
-    if (xTaskCreate(connect_task, "bkl_mqtt", 4096, NULL, 5, NULL) != pdPASS ||
-        xTaskCreate(sample_task, "bkl_sample", 4096, NULL, 5, NULL) != pdPASS ||
-        xTaskCreate(upload_task, "bkl_upload", 4096, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "无法创建采样/上报任务");
+    if (xTaskCreate(connect_task, "bkl_mqtt", 6144, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "无法创建 MQTT 连接任务");
+    }
+    if (xTaskCreate(sample_task, "bkl_sample", 5120, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "无法创建 GNSS 采样任务");
+    }
+    if (xTaskCreate(upload_task, "bkl_upload", 5120, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "无法创建批量上报任务");
     }
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(60000));
-        ESP_LOGI(TAG, "心跳：mqtt=%d gnss=%d 缓冲 %u 条，丢弃累计 %u",
-                 bkl_mqtt_connected() ? 1 : 0, s_gps_fix ? 1 : 0,
-                 (unsigned)bkl_ringbuf_count(&s_ring),
-                 (unsigned)bkl_ringbuf_dropped(&s_ring));
+        uint32_t count = 0;
+        uint32_t dropped = 0;
+        bkl_ringbuf_stats(&s_ring, &count, &dropped);
+        ESP_LOGI(TAG, "心跳：at=%d mqtt=%d gnss=%d 缓冲 %u 条，丢弃累计 %u",
+                 bkl_at_ready() ? 1 : 0, bkl_mqtt_connected() ? 1 : 0,
+                 s_gps_fix ? 1 : 0, (unsigned)count, (unsigned)dropped);
     }
 }

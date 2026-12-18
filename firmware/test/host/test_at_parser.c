@@ -30,10 +30,15 @@ int main(void)
     CHECK(bkl_at_classify_line("  OK\r\n", "+QMTOPEN:") == BKL_AT_LINE_OK);
     CHECK(bkl_at_classify_line("ERROR", "+QMTOPEN:") == BKL_AT_LINE_ERROR);
     CHECK(bkl_at_classify_line("+CME ERROR: 516", "+QGPSLOC:") == BKL_AT_LINE_ERROR);
+    CHECK(bkl_at_classify_line("+CMS ERROR: 500", NULL) == BKL_AT_LINE_ERROR);
     CHECK(bkl_at_classify_line("+QMTOPEN: 0,0", "+QMTOPEN:") == BKL_AT_LINE_URC);
     /* 模组重启的 RDY 必须按 URC 分发，否则会话失效不会被感知。 */
     CHECK(bkl_at_classify_line("RDY", NULL) == BKL_AT_LINE_URC);
     CHECK(bkl_at_classify_line("  RDY\r\n", NULL) == BKL_AT_LINE_URC);
+    CHECK(bkl_at_is_rdy("RDY"));
+    CHECK(bkl_at_is_rdy("  RDY\r\n"));
+    CHECK(!bkl_at_is_rdy("READY"));
+    CHECK(!bkl_at_is_rdy(NULL));
     CHECK(bkl_at_classify_line("+QMTRECV: 0,1,\"v1/device/x/cmd\",42", "+QMTOPEN:") ==
           BKL_AT_LINE_URC);
     CHECK(bkl_at_classify_line("AT+QMTOPEN=0,\"h\",8883", "+QMTOPEN:") == BKL_AT_LINE_OTHER);
@@ -59,6 +64,13 @@ int main(void)
 
     bkl_at_line_acc_reset(&acc);
     CHECK(feed_string(&acc, "OK\n", line, sizeof(line)) == 1);
+    CHECK(strcmp(line, "OK") == 0);
+
+    /* EC800M 常发 \r\r\n 或前导 \r，所有多余 CR 都必须剥掉。 */
+    bkl_at_line_acc_reset(&acc);
+    CHECK(feed_string(&acc, "RDY\r\r\n", line, sizeof(line)) == 1);
+    CHECK(strcmp(line, "RDY") == 0);
+    CHECK(feed_string(&acc, "\rOK\r\r\n", line, sizeof(line)) == 1);
     CHECK(strcmp(line, "OK") == 0);
 
     bkl_at_line_acc_reset(&acc);
@@ -101,6 +113,16 @@ int main(void)
     CHECK(bkl_at_state_step(&st, BKL_AT_LINE_OK, false) == BKL_AT_ACTION_IGNORE);
     CHECK(st.ok_seen);
     CHECK(bkl_at_state_step(&st, BKL_AT_LINE_URC, true) == BKL_AT_ACTION_COMPLETE);
+    CHECK(!st.pending);
+
+    /* 同步查询（AT+QIACT?/AT+QLTS=2/AT+QFLST）：收到裸 OK 说明无数据，立刻结束。 */
+    bkl_at_state_begin_sync(&st);
+    CHECK(bkl_at_state_step(&st, BKL_AT_LINE_OK, false) == BKL_AT_ACTION_NO_MATCH);
+    CHECK(!st.pending);
+
+    bkl_at_state_begin_sync(&st);
+    CHECK(bkl_at_state_step(&st, BKL_AT_LINE_URC, true) == BKL_AT_ACTION_MATCH);
+    CHECK(bkl_at_state_step(&st, BKL_AT_LINE_OK, false) == BKL_AT_ACTION_COMPLETE);
     CHECK(!st.pending);
 
     /* 只等 OK 的命令。 */
