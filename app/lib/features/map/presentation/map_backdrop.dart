@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -138,16 +139,31 @@ class _AmapViewState extends State<_AmapView> {
     }
   }
 
+  // TextureMapView 内部用 OpenGL TextureView 渲染；默认 AndroidView(TLHC) 在部分机型
+  // 上缩放/平移后不会触发 PlatformViewWrapper 重绘而卡在旧帧，改用 Hybrid Composition。
   @override
-  Widget build(BuildContext context) => AndroidView(
+  Widget build(BuildContext context) => PlatformViewLink(
         viewType: _viewType,
-        gestureRecognizers: const {
-          Factory<EagerGestureRecognizer>(EagerGestureRecognizer.new),
-        },
-        onPlatformViewCreated: (id) {
-          if (!mounted) return;
-          _channel = MethodChannel('$_viewType/$id');
-          unawaited(_sync());
-        },
+        surfaceFactory: (context, controller) => AndroidViewSurface(
+          controller: controller as AndroidViewController,
+          gestureRecognizers: const {
+            Factory<EagerGestureRecognizer>(EagerGestureRecognizer.new),
+          },
+          hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+        ),
+        onCreatePlatformView: (params) =>
+            PlatformViewsService.initExpensiveAndroidView(
+          id: params.id,
+          viewType: _viewType,
+          layoutDirection: TextDirection.ltr,
+          onFocus: () => params.onFocusChanged(true),
+        )
+              ..addOnPlatformViewCreatedListener((id) {
+                params.onPlatformViewCreated(id);
+                if (!mounted) return;
+                _channel = MethodChannel('$_viewType/$id');
+                unawaited(_sync());
+              })
+              ..create(),
       );
 }

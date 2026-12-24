@@ -63,6 +63,8 @@ internal class AmapPlatformView(
     init {
         map.uiSettings.apply {
             isZoomControlsEnabled = false
+            isZoomGesturesEnabled = true
+            isScrollGesturesEnabled = true
             logoPosition = AMapOptions.LOGO_POSITION_BOTTOM_LEFT
             setLogoLeftMargin((12 * density).roundToInt())
         }
@@ -257,10 +259,11 @@ internal class AmapPlatformView(
         val now = SystemClock.elapsedRealtime()
         val deadline = phoneFocusDeadline
         if (deadline != null) {
-            if (now < deadline || phonePoint == null) return null
+            if (now < deadline) return null
+            val fallback = phonePoint ?: marker?.position ?: return null
             // 超时先给出可用视角，第一笔精确定位到达时补正一次。
             awaitingPrecisePhoneFocus = true
-            return phonePoint
+            return fallback
         }
 
         // 给精确 GPS 两个定位周期，避免先到的网络位置锁住镜头。

@@ -111,8 +111,8 @@ class _NativeMap {
   Map<String, Object?> get current => updates[active.single] ?? {};
 }
 
-Finder get _map => find.byWidgetPredicate(
-    (widget) => widget is AndroidView && widget.viewType == 'bkl/amap-view');
+Finder get _map => find.byWidgetPredicate((widget) =>
+    widget is PlatformViewLink && widget.viewType == 'bkl/amap-view');
 
 Future<({ProviderContainer container, _NativeMap map})> _mount(
     WidgetTester tester, _TestApi first,
