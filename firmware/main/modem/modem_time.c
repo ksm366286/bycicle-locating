@@ -99,29 +99,39 @@ static uint32_t remaining_ms(uint32_t total_ms, TickType_t start)
     return elapsed < total_ms ? total_ms - elapsed : 0;
 }
 
-/* 链路不稳时不要把整个预算耗在一次等待上：按 4 s 分片重试。 */
-static esp_err_t query_with_retry(const char *cmd, const char *prefix, char *line,
-                                  size_t line_cap, uint32_t total_ms, TickType_t start)
+typedef int (*time_parse_fn_t)(const char *line, int64_t *epoch_s);
+
+/* 单次查询 AT 时间源：成功返回 ESP_OK，暂未校时返回 ESP_ERR_NOT_FOUND，
+ * 模组明确报 ERROR 等不可恢复错返回 ESP_ERR_INVALID_RESPONSE。 */
+static esp_err_t try_at_time_once(const char *cmd, const char *prefix,
+                                  const char *source, time_parse_fn_t parse,
+                                  uint32_t slice_ms, bool *logged_wait)
 {
-    for (;;) {
-        if (!bkl_at_ready()) {
-            return ESP_ERR_INVALID_STATE;
+    char line[BKL_AT_LINE_MAX];
+    line[0] = '\0';
+    esp_err_t err = bkl_at_cmd_once(cmd, prefix, line, sizeof(line), slice_ms);
+    if (err == ESP_OK) {
+        int64_t epoch = 0;
+        if (parse(line, &epoch) == 0) {
+            esp_err_t aerr = accept_time(epoch, source);
+            return aerr == ESP_OK ? ESP_OK : ESP_FAIL;
         }
-        uint32_t budget = remaining_ms(total_ms, start);
-        if (budget == 0) {
-            return ESP_ERR_TIMEOUT;
+        if (!*logged_wait) {
+            ESP_LOGW(TAG, "%s 时间未就绪，等待网络/GNSS 校时: %s", source, line);
+            *logged_wait = true;
         }
-        uint32_t slice = budget < 4000 ? budget : 4000;
-        line[0] = '\0';
-        esp_err_t err = bkl_at_cmd_once(cmd, prefix, line, line_cap, slice);
-        if (err == ESP_OK) {
-            return ESP_OK;
-        }
-        if (err != ESP_ERR_TIMEOUT) {
-            return err;
-        }
-        vTaskDelay(pdMS_TO_TICKS(200));
+        return ESP_ERR_NOT_FOUND;
     }
+    if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_TIMEOUT) {
+        if (!*logged_wait) {
+            ESP_LOGW(TAG, "%s 暂未返回有效时间（%s），继续等待",
+                     source, esp_err_to_name(err));
+            *logged_wait = true;
+        }
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGW(TAG, "%s 查询失败（%s）: %s", source, esp_err_to_name(err), line);
+    return err;
 }
 
 esp_err_t bkl_time_sync(uint32_t timeout_ms)
@@ -130,72 +140,75 @@ esp_err_t bkl_time_sync(uint32_t timeout_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
-    char line[BKL_AT_LINE_MAX];
-    int64_t epoch = 0;
+    TickType_t start = xTaskGetTickCount();
+    bool qlts_enabled = true;
+    bool cclk_enabled = true;
+    bool qlts_logged = false;
+    bool cclk_logged = false;
 
-    /* 前序源各占 1/3，保证 QLTS/CCLK 持续超时时 GNSS 仍有回退预算。 */
-    uint32_t qlts_ms = 0;
-    uint32_t cclk_ms = 0;
-    uint32_t gnss_ms = 0;
-    bkl_time_split_budget(timeout_ms, &qlts_ms, &cclk_ms, &gnss_ms);
-
-    line[0] = '\0';
-    TickType_t q_start = xTaskGetTickCount();
-    esp_err_t qerr = query_with_retry("AT+QLTS=2", "+QLTS:", line, sizeof(line),
-                                      qlts_ms, q_start);
-    if (qerr == ESP_OK) {
-        if (bkl_time_parse_qlts(line, &epoch) == 0) {
-            esp_err_t err = accept_time(epoch, "QLTS");
-            if (err == ESP_OK) {
-                return ESP_OK;
-            }
-        } else {
-            ESP_LOGW(TAG, "QLTS 解析失败: %s", line);
-        }
-    } else {
-        ESP_LOGW(TAG, "QLTS 查询失败（%s）: %s", esp_err_to_name(qerr), line);
-    }
-
-    if (!bkl_at_ready()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    epoch = 0;
-    line[0] = '\0';
-    TickType_t c_start = xTaskGetTickCount();
-    esp_err_t cerr = query_with_retry("AT+CCLK?", "+CCLK:", line, sizeof(line),
-                                      cclk_ms, c_start);
-    if (cerr == ESP_OK) {
-        if (bkl_time_parse_cclk(line, &epoch) == 0) {
-            esp_err_t err = accept_time(epoch, "CCLK");
-            if (err == ESP_OK) {
-                return ESP_OK;
-            }
-        } else {
-            ESP_LOGW(TAG, "CCLK 解析失败: %s", line);
-        }
-    } else {
-        ESP_LOGW(TAG, "CCLK 查询失败（%s）: %s", esp_err_to_name(cerr), line);
-    }
-
-    TickType_t g_start = xTaskGetTickCount();
+    /* 轮询 QLTS → CCLK → GNSS：冷启动时 NITZ 可能晚于 AT 就绪数秒，
+     * 轮询可避免单源返回 2070/1970 默认时钟后立刻放弃，也不会在单源白等 30 s。 */
     for (;;) {
         if (!bkl_at_ready()) {
             return ESP_ERR_INVALID_STATE;
         }
-        uint32_t budget = remaining_ms(gnss_ms, g_start);
+        uint32_t budget = remaining_ms(timeout_ms, start);
+        if (budget == 0) {
+            break;
+        }
+
+        if (qlts_enabled) {
+            uint32_t slice = budget < 4000 ? budget : 4000;
+            esp_err_t err = try_at_time_once("AT+QLTS=2", "+QLTS:", "QLTS",
+                                             bkl_time_parse_qlts, slice, &qlts_logged);
+            if (err == ESP_OK) {
+                return ESP_OK;
+            }
+            if (err == ESP_ERR_INVALID_RESPONSE) {
+                qlts_enabled = false;
+            }
+        }
+
+        if (!bkl_at_ready()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        budget = remaining_ms(timeout_ms, start);
+        if (budget == 0) {
+            break;
+        }
+
+        if (cclk_enabled) {
+            uint32_t slice = budget < 4000 ? budget : 4000;
+            esp_err_t err = try_at_time_once("AT+CCLK?", "+CCLK:", "CCLK",
+                                             bkl_time_parse_cclk, slice, &cclk_logged);
+            if (err == ESP_OK) {
+                return ESP_OK;
+            }
+            if (err == ESP_ERR_INVALID_RESPONSE) {
+                cclk_enabled = false;
+            }
+        }
+
+        if (!bkl_at_ready()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        budget = remaining_ms(timeout_ms, start);
         if (budget == 0) {
             break;
         }
 
         bkl_gnss_fix_t fix;
-        esp_err_t err = bkl_gnss_read(&fix);
-        if (err == ESP_OK && fix.valid && bkl_time_is_valid(fix.sample.ts_s)) {
+        esp_err_t gerr = bkl_gnss_read(&fix);
+        if (gerr == ESP_OK && fix.valid && bkl_time_is_valid(fix.sample.ts_s)) {
             if (accept_time(fix.sample.ts_s, "GNSS") == ESP_OK) {
                 return ESP_OK;
             }
         }
 
+        budget = remaining_ms(timeout_ms, start);
+        if (budget == 0) {
+            break;
+        }
         uint32_t sleep_ms = budget < 1000 ? budget : 1000;
         vTaskDelay(pdMS_TO_TICKS(sleep_ms));
     }

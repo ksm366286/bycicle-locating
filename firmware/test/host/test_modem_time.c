@@ -68,7 +68,7 @@ int main(void)
     CHECK(bkl_time_format_cclk(1796124030LL, buf, 5) == -1);
     CHECK(bkl_time_format_cclk(1796124030LL, NULL, sizeof(buf)) == -1);
 
-    /* 有效窗口 [2020-01-01, 2100-01-01) */
+    /* 有效窗口 [2020-01-01, 2050-01-01) */
     CHECK(bkl_time_is_valid(1796124030LL));
     CHECK(bkl_time_is_valid(BKL_TIME_MIN_VALID_S));
     CHECK(!bkl_time_is_valid(BKL_TIME_MIN_VALID_S - 1));
@@ -79,9 +79,17 @@ int main(void)
     CHECK(bkl_time_format_cclk(BKL_TIME_MAX_VALID_S, buf, sizeof(buf)) == -1);
 
     e = 0;
-    CHECK(bkl_time_parse_qlts("+QLTS: \"2099/12/31,23:59:59+00\"", &e) == 0);
+    CHECK(bkl_time_parse_qlts("+QLTS: \"2049/12/31,23:59:59+00\"", &e) == 0);
     CHECK(e == BKL_TIME_MAX_VALID_S - 1);
-    CHECK(bkl_time_parse_qlts("+QLTS: \"2100/01/01,00:00:00+00\"", &e) == -1);
+    CHECK(bkl_time_parse_qlts("+QLTS: \"2050/01/01,00:00:00+00\"", &e) == -1);
+
+    /* EC800M 冷启动未同步 NITZ 时的默认/异常时钟必须全部拒收 */
+    CHECK(bkl_time_parse_qlts("+QLTS: \"\"", &e) == -1);
+    CHECK(bkl_time_parse_qlts("+QLTS: \"2070/01/01,00:00:11+32,0\"", &e) == -1);
+    CHECK(bkl_time_parse_qlts("+QLTS: \"2070/01/01,00:15:14+32,0\"", &e) == -1);
+    CHECK(bkl_time_parse_qlts("+QLTS: \"2080/01/01,00:00:05+32,0\"", &e) == -1);
+    CHECK(bkl_time_parse_cclk("+CCLK: \"69/12/31,16:00:11+00\"", &e) == -1);
+    CHECK(bkl_time_parse_cclk("+CCLK: \"70/01/01,00:00:11+32\"", &e) == -1);
 
     /* 预算必须给 GNSS 留出回退时间：前序源最多各占 1/3。 */
     uint32_t q = 0;
