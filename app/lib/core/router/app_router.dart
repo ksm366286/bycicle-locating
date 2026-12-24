@@ -5,11 +5,13 @@ import 'package:go_router/go_router.dart';
 import '../../features/auth/presentation/login_page.dart';
 import '../../features/device/pairing/pairing_page.dart';
 import '../../features/device/presentation/device_page.dart';
+import '../../features/device/presentation/find_bike_page.dart';
 import '../../features/map/presentation/map_page.dart';
 import '../../features/map/presentation/map_backdrop.dart';
 import '../../features/ride/presentation/ride_list_page.dart';
 import '../../features/settings/presentation/settings_page.dart';
 import '../map_access.dart';
+import '../providers.dart';
 import '../session.dart';
 import 'main_shell.dart';
 
@@ -99,6 +101,20 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         path: '/device/pair',
         pageBuilder: (context, state) =>
             floatingRoute(state, const PairingPage()),
+      ),
+      GoRoute(
+        path: '/device/find',
+        pageBuilder: (context, state) {
+          final device = ref.read(selectedDeviceProvider);
+          if (device == null) {
+            return NoTransitionPage(key: state.pageKey, child: const MapPage());
+          }
+          return CupertinoPage<void>(
+            key: state.pageKey,
+            fullscreenDialog: true,
+            child: FindBikePage(device: device),
+          );
+        },
       ),
       GoRoute(
         path: '/bind',

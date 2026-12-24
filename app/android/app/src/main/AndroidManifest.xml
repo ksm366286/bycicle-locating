@@ -6,6 +6,14 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <!-- Android 11 及以下 BLE 扫描与连接；Android 12+ 使用 BLUETOOTH_SCAN/CONNECT。 -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-permission android:name="android.permission.NFC"/>
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false"/>
+    <uses-feature android:name="android.hardware.nfc" android:required="false"/>
 
     <application
         android:allowBackup="false"
@@ -35,6 +43,32 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!-- ST25DV16K Type 5 绑定 URI 触碰直接唤起绑定页（docs/pairing.md §2）。 -->
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data
+                    android:scheme="https"
+                    android:host="api.bycicle-locating.top"
+                    android:pathPrefix="/bind"/>
+                <data
+                    android:scheme="https"
+                    android:host="bycicle-locating.top"
+                    android:pathPrefix="/bind"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="https"
+                    android:host="api.bycicle-locating.top"
+                    android:pathPrefix="/bind"/>
+                <data
+                    android:scheme="https"
+                    android:host="bycicle-locating.top"
+                    android:pathPrefix="/bind"/>
             </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.

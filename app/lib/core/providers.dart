@@ -129,16 +129,24 @@ class DeviceActions {
   }
 }
 
-/// BLE 客户端。M1 换成 flutter_blue_plus 实现，页面代码不变。
+/// BLE 客户端（Android 原生 NimBLE GATT 近场通道，测试中可覆盖）。
 final bleClientProvider = Provider<BleClient>((ref) {
-  const client = UnimplementedBleClient();
+  final client = PlatformBleClient();
   ref.onDispose(() {
     client.dispose();
   });
   return client;
 });
 
-/// NFC 读取器。M1 换成 nfc_manager 实现。
+/// 指定车辆的蓝牙近场状态流（仅在页面订阅期间扫描/轮询 RSSI，离开即释放）。
+final deviceBleStatusProvider =
+    StreamProvider.autoDispose.family<BleStatus, String>((ref, deviceId) {
+  return ref.watch(bleClientProvider).watchStatus(deviceId);
+});
+
+/// NFC 读取器（Android 原生 ISO 15693 / Type 5 通道，测试中可覆盖）。
 final nfcReaderProvider = Provider<NfcReader>((ref) {
-  return const UnimplementedNfcReader();
+  final reader = PlatformNfcReader();
+  ref.onDispose(reader.dispose);
+  return reader;
 });

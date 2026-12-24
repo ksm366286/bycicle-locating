@@ -4,6 +4,7 @@
 
 #include "driver/i2s_std.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -77,7 +78,17 @@ static void audio_render_pattern(const bkl_beep_pattern_t *pattern)
         return;
     }
 
+    int64_t t0_us = esp_timer_get_time();
+    ESP_LOGI(BKL_AUDIO_TAG,
+             "开始播放提示音：%u Hz on=%u ms off=%u ms repeat=%u amp=%d "
+             "(LRCLK=%d BCLK=%d DIN=%d)",
+             (unsigned)pattern->freq_hz, (unsigned)pattern->on_ms,
+             (unsigned)pattern->off_ms, (unsigned)pattern->repeat,
+             (int)CONFIG_BKL_AUDIO_AMPLITUDE, CONFIG_BKL_AUDIO_LRCLK,
+             CONFIG_BKL_AUDIO_BCLK, CONFIG_BKL_AUDIO_DIN);
+
     bool wrote_any = false;
+    uint32_t total_frames = 0;
     int16_t chunk[BKL_AUDIO_CHUNK_FRAMES];
     for (;;) {
         size_t got = bkl_beep_stream_read(&stream, chunk, BKL_AUDIO_CHUNK_FRAMES);
@@ -94,6 +105,7 @@ static void audio_render_pattern(const bkl_beep_pattern_t *pattern)
         if (err != ESP_OK) {
             break;
         }
+        total_frames += BKL_AUDIO_CHUNK_FRAMES;
         if (got < BKL_AUDIO_CHUNK_FRAMES) {
             break; /* 最后一块已补零写完 */
         }
@@ -112,6 +124,9 @@ static void audio_render_pattern(const bkl_beep_pattern_t *pattern)
     if (err != ESP_OK) {
         ESP_LOGW(BKL_AUDIO_TAG, "i2s_channel_disable 失败: %s", esp_err_to_name(err));
     }
+    int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000;
+    ESP_LOGI(BKL_AUDIO_TAG, "提示音播放完成（共写 %lu 帧，耗时 %ld ms）",
+             (unsigned long)total_frames, (long)elapsed_ms);
 }
 
 static void audio_task(void *arg)
@@ -215,12 +230,12 @@ esp_err_t bkl_audio_play(const bkl_beep_pattern_t *pattern)
 
 esp_err_t bkl_audio_find_me(void)
 {
-    /* 2 kHz、120 ms 响 + 80 ms 停、3 声 ≈ 0.6 s。低频沉闷/高频刺耳，2 kHz 在户外最容易被听到。 */
+    /* 2 kHz、180 ms 响 + 120 ms 停、5 声 ≈ 1.4 s。2 kHz 在户外最容易被听到。 */
     const bkl_beep_pattern_t pattern = {
         .freq_hz = 2000,
-        .on_ms = 120,
-        .off_ms = 80,
-        .repeat = 3,
+        .on_ms = 180,
+        .off_ms = 120,
+        .repeat = 5,
     };
     return bkl_audio_play(&pattern);
 }

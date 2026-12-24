@@ -92,6 +92,26 @@ jobs:
       - name: 运行 GNSS 解析测试
         run: ./test_gnss_parse
 
+      - name: 编译 ST25DV NDEF 编解码测试
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror \
+            -I main -I main/nfc \
+            test/host/test_st25dv_ndef.c main/nfc/st25dv_ndef.c \
+            -o test_st25dv_ndef
+
+      - name: 运行 ST25DV NDEF 编解码测试
+        run: ./test_st25dv_ndef
+
+      - name: 编译 BLE 协议与分片测试
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror \
+            -I main -I main/ble \
+            test/host/test_ble_proto.c main/ble/ble_proto.c \
+            -o test_ble_proto
+
+      - name: 运行 BLE 协议与分片测试
+        run: ./test_ble_proto
+
       - name: 运行设备 provisioning 测试
         run: python scripts/test_provision.py -v
         working-directory: ${{ github.workspace }}

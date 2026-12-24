@@ -21,7 +21,7 @@ class Env {
   /// 绑定落地页域名，与 NFC 标签里写入的 URI 必须一致。
   static const String bindHost = String.fromEnvironment(
     'BIND_HOST',
-    defaultValue: 'bkl.example.com',
+    defaultValue: 'api.bycicle-locating.top',
   );
 
   /// 近场判定：进入/退出阈值（dBm）。滞回 13 dB，防止边界抖动（pairing.md §6）。

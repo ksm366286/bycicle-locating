@@ -1,8 +1,10 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/api/api_client.dart';
+import '../../../core/ble/ble_client.dart';
 import '../../../core/providers.dart';
 import '../../../core/router/main_shell.dart';
 import '../../../core/theme/app_surface.dart';
@@ -22,8 +24,7 @@ class _DevicePageState extends ConsumerState<DevicePage> {
         context: context,
         builder: (context) => CupertinoAlertDialog(
               title: const Text('解绑车辆？'),
-              content:
-                  Text('${device.label ?? device.id}\n解绑后，持有标签声明码的人可以重新绑定。'),
+              content: Text('${device.displayName}\n解绑后，持有标签声明码的人可以重新绑定。'),
               actions: [
                 CupertinoDialogAction(
                     onPressed: () => Navigator.pop(context, false),
@@ -85,7 +86,7 @@ class _DevicePageState extends ConsumerState<DevicePage> {
                     child: Column(children: [
                       for (final device in items) ...[
                         CupertinoListTile(
-                          title: Text(device.label ?? device.id),
+                          title: Text(device.displayName),
                           subtitle: Text(device.id),
                           trailing: selected?.id == device.id
                               ? Icon(CupertinoIcons.check_mark,
@@ -113,6 +114,8 @@ class _DevicePageState extends ConsumerState<DevicePage> {
               const SizedBox(height: 16),
               _TelemetryStatus(target: target),
             ],
+            const SizedBox(height: 16),
+            _BleProximityCard(deviceId: selected.id),
             const SizedBox(height: 16),
             AppSurface(
                 padding: const EdgeInsets.symmetric(vertical: 4),
@@ -209,6 +212,110 @@ class _TelemetryStatus extends ConsumerWidget {
           );
         },
       );
+}
+
+class _BleProximityCard extends ConsumerWidget {
+  const _BleProximityCard({required this.deviceId});
+
+  final String deviceId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final asyncBle = ref.watch(deviceBleStatusProvider(deviceId));
+    final status = asyncBle.valueOrNull;
+    final secondary = CupertinoColors.secondaryLabel.resolveFrom(context);
+    final primary = CupertinoTheme.of(context).primaryColor;
+
+    final String title;
+    final String subtitle;
+    final Color badgeColor;
+
+    if (status == null || status.zone == BleProximityZone.searching) {
+      title = '正在感应蓝牙信号';
+      subtitle = '打开蓝牙靠近车辆可测距与响铃找车';
+      badgeColor = secondary;
+    } else if (status.zone == BleProximityZone.here ||
+        status.zone == BleProximityZone.nearby) {
+      final dist = status.estimatedDistanceM;
+      title = status.zone == BleProximityZone.here ? '就在手边' : '车在附近';
+      subtitle = dist != null
+          ? '约 ${dist.toStringAsFixed(1)} 米（${status.rssiDbm ?? '--'} dBm，仅供参考）'
+          : '已进入近场范围';
+      badgeColor = const Color(0xFF199E54);
+    } else if (status.zone == BleProximityZone.far) {
+      final dist = status.estimatedDistanceM;
+      title = '信号较弱 · 继续靠近';
+      subtitle = dist != null
+          ? '约 ${dist.toStringAsFixed(1)} 米（${status.rssiDbm ?? '--'} dBm）'
+          : '已连接蓝牙，请靠近车辆';
+      badgeColor = primary;
+    } else if (status.zone == BleProximityZone.bluetoothOff) {
+      title = '手机蓝牙未开启';
+      subtitle = '开启蓝牙后可判断车辆是否在附近';
+      badgeColor = secondary;
+    } else if (status.zone == BleProximityZone.permissionRequired) {
+      title = '需要蓝牙权限';
+      subtitle = '进入近场查找页即可授权附近设备权限';
+      badgeColor = secondary;
+    } else {
+      title = '蓝牙近场查找';
+      subtitle = '感应车距并播放找车提示音';
+      badgeColor = secondary;
+    }
+
+    return AppSurface(
+      padding: const EdgeInsets.all(16),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: badgeColor.withValues(alpha: 0.14),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              CupertinoIcons.dot_radiowaves_left_right,
+              size: 20,
+              color: badgeColor,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title,
+                    style: const TextStyle(
+                        fontSize: 15, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 2),
+                Text(subtitle,
+                    style: TextStyle(fontSize: 13, color: secondary)),
+              ],
+            ),
+          ),
+          CupertinoButton(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            color: (status?.isNearby ?? false)
+                ? const Color(0xFF199E54)
+                : primary.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(14),
+            onPressed: () => context.push('/device/find'),
+            child: Text(
+              '找我的车',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: (status?.isNearby ?? false)
+                    ? CupertinoColors.white
+                    : primary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 String _localTime(DateTime utc) {

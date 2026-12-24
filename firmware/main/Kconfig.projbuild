@@ -81,20 +81,20 @@ menu "自行车定位设备"
 
     config BKL_AUDIO_LRCLK
         int "提示音 I²S LRCLK（WS）引脚"
-        default 14
+        default 18
         help
             I²S 数字功放模块的 LRCLK/WS。实物接线见 docs/hardware.md §3.1/§3.2。
             注意 GPIO22–25 在 ESP32-S3 上不存在，别写进这里。
 
     config BKL_AUDIO_BCLK
         int "提示音 I²S BCLK（SCK）引脚"
-        default 13
+        default 11
         help
             I²S 数字功放模块的 BCLK/SCK。
 
     config BKL_AUDIO_DIN
         int "提示音 I²S 数据输出引脚"
-        default 12
+        default 10
         help
             连接功放模块的 DIN 焊盘。接线见 docs/hardware.md §3.2。
 
@@ -119,5 +119,30 @@ menu "自行车定位设备"
         default n
         help
             上电自检 I²S 通道与喇叭接线是否正常，仅用于产线与硬件验证，正式固件请关闭。
+
+    config BKL_I2C_SDA_GPIO
+        int "共享 I²C 总线 SDA 引脚（ST25DV16K / MPU-6050）"
+        default 5
+        help
+            见 docs/hardware.md §3（默认 GPIO5）。
+
+    config BKL_I2C_SCL_GPIO
+        int "共享 I²C 总线 SCL 引脚（ST25DV16K / MPU-6050）"
+        default 6
+        help
+            见 docs/hardware.md §3（默认 GPIO6）。
+
+    config BKL_NFC_GPO_GPIO
+        int "ST25DV16K GPO 中断引脚（-1 表示未接）"
+        default 9
+        help
+            用于 RF 场变化检测，见 docs/hardware.md §3（默认 GPIO9）。
+
+    config BKL_NFC_PROVISION_SERIAL
+        bool "启用 UART0 产线 NFC 写卡指令（仅产线烧写用，正式固件关闭）"
+        default n
+        help
+            开启后固件监听 UART0 的 BKL_NFC_WRITE / BKL_NFC_READ / BKL_NFC_STATUS 指令，
+            通过驱动写入并校验 ST25DV16K 绑定 URI（不回显声明码）。正式固件必须保持关闭。
 
 endmenu

@@ -37,6 +37,15 @@ class DeviceView {
   /// 非空即表示有车主。
   bool get isClaimed => state == 'CLAIMED';
 
+  /// 面向界面的展示名：空值或包含解码替换符时回退到设备编号。
+  String get displayName {
+    final trimmed = label?.trim();
+    if (trimmed == null || trimmed.isEmpty || trimmed.contains('\uFFFD')) {
+      return id;
+    }
+    return trimmed;
+  }
+
   factory DeviceView.fromJson(Map<String, dynamic> json) {
     final lastSeen = json['lastSeenAt'] as String?;
     return DeviceView(

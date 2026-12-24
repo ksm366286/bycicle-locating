@@ -1,6 +1,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "driver/i2c_master.h"
+#ifdef CONFIG_BKL_NFC_PROVISION_SERIAL
+#include "driver/uart.h"
+#endif
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -13,6 +17,7 @@
 #include "audio_out.h"
 #include "ble_status.h"
 #include "dev_config.h"
+#include "light_pwm.h"
 #include "modem_at.h"
 #include "modem_gnss.h"
 #include "modem_mqtt.h"
@@ -45,6 +50,8 @@ static char s_will_scratch[512];
 static size_t s_will_len;
 static bool s_will_valid;
 static volatile bool s_gps_fix;
+static i2c_master_bus_handle_t s_i2c_bus;
+static bool s_nfc_ready;
 
 /* --- RAM 版存储后端 --- */
 
@@ -135,7 +142,7 @@ static esp_err_t build_status_payload(bool online, char *buf, size_t cap, size_t
         .ts_s = now_s,
         .online = online,
         .gps_fix = s_gps_fix,
-        .ble_enabled = false,
+        .ble_enabled = bkl_ble_enabled(),
         .battery = NULL,
     };
     int n = bkl_proto_encode_status(buf, cap, &st);
@@ -355,6 +362,127 @@ static void run_selftest(void)
 }
 #endif
 
+#ifdef CONFIG_BKL_NFC_PROVISION_SERIAL
+/* 产线串口写卡任务：仅在显式开启 Kconfig 开关时编译，全程不回显、不打印声明码。 */
+static void nfc_provision_task(void *arg)
+{
+    (void)arg;
+    esp_err_t uerr = uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0);
+    if (uerr != ESP_OK && uerr != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "NFC 产线串口安装失败（%s）", esp_err_to_name(uerr));
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGW(TAG, "NFC 产线串口模式已启用（仅限工站写卡，勿用于正式固件）");
+
+    char line[192];
+    size_t pos = 0;
+    for (;;) {
+        uint8_t ch = 0;
+        int n = uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(500));
+        if (n <= 0) {
+            continue;
+        }
+        if (ch == '\r') {
+            continue;
+        }
+        if (ch != '\n') {
+            if (pos + 1 < sizeof(line)) {
+                line[pos++] = (char)ch;
+            }
+            continue;
+        }
+        line[pos] = '\0';
+        pos = 0;
+
+        if (strncmp(line, "BKL_NFC_WRITE ", 14) == 0) {
+            char host[64] = {0};
+            char dev_id[40] = {0};
+            char claim[32] = {0};
+            if (sscanf(line + 14, "%63s %39s %31s", host, dev_id, claim) == 3) {
+                esp_err_t werr = bkl_st25dv_write_bind_uri(host, dev_id, claim);
+                if (werr == ESP_OK) {
+                    printf("BKL_NFC_OK\n");
+                } else {
+                    printf("BKL_NFC_ERR %s\n", esp_err_to_name(werr));
+                }
+            } else {
+                printf("BKL_NFC_ERR ESP_ERR_INVALID_ARG\n");
+            }
+            memset(claim, 0, sizeof(claim));
+        } else if (strcmp(line, "BKL_NFC_READ") == 0) {
+            char uri[BKL_NDEF_URI_MAX + 1];
+            char redacted[BKL_NDEF_URI_MAX + 1];
+            esp_err_t rerr = bkl_st25dv_read_uri(uri, sizeof(uri));
+            if (rerr == ESP_OK &&
+                bkl_st25dv_redact_uri(uri, redacted, sizeof(redacted)) == 0) {
+                printf("BKL_NFC_URI %s\n", redacted);
+            } else {
+                printf("BKL_NFC_ERR %s\n", esp_err_to_name(rerr));
+            }
+            memset(uri, 0, sizeof(uri));
+        } else if (strcmp(line, "BKL_NFC_STATUS") == 0) {
+            printf("BKL_NFC_STATUS ready=%d rf=%d gpo=%lu\n",
+                   s_nfc_ready ? 1 : 0,
+                   bkl_st25dv_rf_field() ? 1 : 0,
+                   (unsigned long)bkl_st25dv_gpo_events());
+        }
+        fflush(stdout);
+        memset(line, 0, sizeof(line));
+    }
+}
+#endif
+
+static bool on_ble_local_cmd(const bkl_ble_cmd_t *cmd, const char **err_out)
+{
+    if (!cmd) {
+        *err_out = "bad_params";
+        return false;
+    }
+    /* 安全红线（pairing.md §1/§7）：BLE 不鉴权车主，只允许本地 find 响铃找车，
+     * 绝不接受 bind/unbind 或任何高危/控制类动作。 */
+    if (cmd->op == BKL_BLE_CMD_FIND) {
+        esp_err_t audio_err = bkl_audio_find_me();
+        esp_err_t light_err = bkl_light_find_me();
+        if (audio_err == ESP_OK || light_err == ESP_OK) {
+            ESP_LOGI(TAG, "BLE 找车已触发（id=%s, dur_s=%ld, audio=%s, light=%s）",
+                     cmd->id, (long)cmd->dur_s,
+                     esp_err_to_name(audio_err), esp_err_to_name(light_err));
+            return true;
+        }
+        ESP_LOGW(TAG, "BLE 找车触发失败（audio=%s, light=%s）",
+                 esp_err_to_name(audio_err), esp_err_to_name(light_err));
+        *err_out = (audio_err == ESP_ERR_TIMEOUT || light_err == ESP_ERR_TIMEOUT)
+                       ? "busy"
+                       : "internal";
+        return false;
+    }
+    *err_out = "not_supported";
+    return false;
+}
+
+static void push_ble_status_snapshot(void)
+{
+    if (!bkl_ble_enabled() && !bkl_ble_connected()) {
+        return;
+    }
+    const bkl_ble_info_t info = {
+        .device_id = s_cfg.device_id,
+        .model = CONFIG_BKL_DEVICE_MODEL,
+        .firmware = BKL_FIRMWARE_VERSION,
+        .state = "CLAIMED",
+        .gps_fix = s_gps_fix,
+        .online = bkl_mqtt_connected(),
+        .ts_s = bkl_time_now_s(),
+        .has_battery = false,
+    };
+    char buf[320];
+    int n = bkl_ble_encode_info(buf, sizeof(buf), &info);
+    if (n > 0) {
+        (void)bkl_ble_publish_status(buf, (size_t)n);
+    }
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "BKL 固件 %s 启动（型号 %s）", BKL_FIRMWARE_VERSION, CONFIG_BKL_DEVICE_MODEL);
@@ -448,13 +576,53 @@ void app_main(void)
     };
     if (bkl_ble_init(&ble_id) != ESP_OK) {
         ESP_LOGW(TAG, "BLE 未就绪");
+    } else {
+        bkl_ble_set_cmd_handler(on_ble_local_cmd);
+        (void)bkl_ble_set_enabled(true);
     }
-    if (bkl_st25dv_init(0, 5, 6, 9) != ESP_OK) {
-        ESP_LOGW(TAG, "NFC 标签未就绪（ST25DV16K，I²C0 SDA=5 SCL=6 GPO=9）");
+    const i2c_master_bus_config_t i2c_cfg = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = CONFIG_BKL_I2C_SDA_GPIO,
+        .scl_io_num = CONFIG_BKL_I2C_SCL_GPIO,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    esp_err_t i2c_err = i2c_new_master_bus(&i2c_cfg, &s_i2c_bus);
+    if (i2c_err != ESP_OK) {
+        ESP_LOGW(TAG, "共享 I²C0 总线初始化失败（SDA=%d SCL=%d, %s）",
+                 CONFIG_BKL_I2C_SDA_GPIO, CONFIG_BKL_I2C_SCL_GPIO,
+                 esp_err_to_name(i2c_err));
+    } else if (bkl_st25dv_init(s_i2c_bus, CONFIG_BKL_NFC_GPO_GPIO) != ESP_OK) {
+        ESP_LOGW(TAG, "NFC 标签未就绪（ST25DV16K，I²C0 SDA=%d SCL=%d GPO=%d）",
+                 CONFIG_BKL_I2C_SDA_GPIO, CONFIG_BKL_I2C_SCL_GPIO,
+                 CONFIG_BKL_NFC_GPO_GPIO);
+    } else {
+        s_nfc_ready = true;
+        char uri[BKL_NDEF_URI_MAX + 1];
+        char redacted[BKL_NDEF_URI_MAX + 1];
+        esp_err_t rerr = bkl_st25dv_read_uri(uri, sizeof(uri));
+        if (rerr == ESP_OK &&
+            bkl_st25dv_redact_uri(uri, redacted, sizeof(redacted)) == 0) {
+            ESP_LOGI(TAG, "NFC 标签绑定 URI 已就绪：%s", redacted);
+        } else if (rerr == ESP_ERR_NOT_FOUND) {
+            ESP_LOGW(TAG, "NFC 标签在线但尚未写入绑定 URI");
+        } else {
+            ESP_LOGW(TAG, "NFC 标签读取异常（%s）", esp_err_to_name(rerr));
+        }
+        memset(uri, 0, sizeof(uri));
     }
+#ifdef CONFIG_BKL_NFC_PROVISION_SERIAL
+    if (xTaskCreate(nfc_provision_task, "bkl_nfc_prov", 4096, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "无法创建 NFC 产线串口任务");
+    }
+#endif
     if (bkl_audio_init() != ESP_OK) {
         ESP_LOGW(TAG, "提示音未就绪（I²S LRCLK=%d BCLK=%d DIN=%d）", CONFIG_BKL_AUDIO_LRCLK,
                  CONFIG_BKL_AUDIO_BCLK, CONFIG_BKL_AUDIO_DIN);
+    }
+    if (bkl_light_init() != ESP_OK) {
+        ESP_LOGW(TAG, "发光板未就绪（LIGHT_PWM GPIO%d）", CONFIG_BKL_LIGHT_PWM_GPIO);
     }
 
 #ifdef CONFIG_BKL_AUDIO_SELFTEST_ON_BOOT
@@ -492,13 +660,32 @@ void app_main(void)
         ESP_LOGE(TAG, "无法创建批量上报任务");
     }
 
+    uint32_t last_gpo = bkl_st25dv_gpo_events();
+    uint32_t ticks = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(60000));
-        uint32_t count = 0;
-        uint32_t dropped = 0;
-        bkl_ringbuf_stats(&s_ring, &count, &dropped);
-        ESP_LOGI(TAG, "心跳：at=%d mqtt=%d gnss=%d 缓冲 %u 条，丢弃累计 %u",
-                 bkl_at_ready() ? 1 : 0, bkl_mqtt_connected() ? 1 : 0,
-                 s_gps_fix ? 1 : 0, (unsigned)count, (unsigned)dropped);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        ticks++;
+        if (s_nfc_ready) {
+            uint32_t cur_gpo = bkl_st25dv_gpo_events();
+            if (cur_gpo != last_gpo) {
+                last_gpo = cur_gpo;
+                ESP_LOGI(TAG, "NFC RF 场事件（GPO 累计=%lu，rf_field=%d）",
+                         (unsigned long)cur_gpo, bkl_st25dv_rf_field() ? 1 : 0);
+            }
+        }
+        if (ticks % 10 == 0) {
+            push_ble_status_snapshot();
+        }
+        if (ticks >= 120) {
+            ticks = 0;
+            uint32_t count = 0;
+            uint32_t dropped = 0;
+            bkl_ringbuf_stats(&s_ring, &count, &dropped);
+            ESP_LOGI(TAG, "心跳：at=%d mqtt=%d gnss=%d nfc=%d ble=%d/%d 缓冲 %u 条，丢弃累计 %u",
+                     bkl_at_ready() ? 1 : 0, bkl_mqtt_connected() ? 1 : 0,
+                     s_gps_fix ? 1 : 0, s_nfc_ready ? 1 : 0,
+                     bkl_ble_enabled() ? 1 : 0, bkl_ble_connected() ? 1 : 0,
+                     (unsigned)count, (unsigned)dropped);
+        }
     }
 }

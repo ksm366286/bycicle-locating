@@ -10,6 +10,7 @@ idf_component_register(
         "track/seq_store.c"
         "audio/tone_gen.c"
         "audio/audio_out.c"
+        "light/light_pwm.c"
         "modem/at_parser.c"
         "modem/mqtt_at.c"
         "modem/modem_at.c"
@@ -18,14 +19,17 @@ idf_component_register(
         "modem/gnss_parse.c"
         "modem/modem_time.c"
         "modem/modem_time_parse.c"
+        "ble/ble_proto.c"
         "ble/ble_status.c"
         "nfc/st25dv.c"
+        "nfc/st25dv_ndef.c"
         "power/power_mgr.c"
     INCLUDE_DIRS
         "."
         "proto"
         "track"
         "audio"
+        "light"
         "modem"
         "ble"
         "nfc"
@@ -35,6 +39,7 @@ idf_component_register(
         esp_timer
         driver
         esp_netif
+        bt
     EMBED_FILES
         "certs/mqtt-ca.pem"
 )

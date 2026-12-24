@@ -104,4 +104,28 @@ void main() {
         throwsA(isA<ApiException>()
             .having((e) => e.code, '错误码', 'unexpected_response')));
   });
+
+  test('DeviceView.displayName 在空值或含解码替换符时回退设备编号', () {
+    const named = DeviceView(
+        id: _deviceId,
+        model: 'BKL1',
+        state: 'CLAIMED',
+        bound: true,
+        label: ' 通勤车 ');
+    const blank = DeviceView(
+        id: _deviceId,
+        model: 'BKL1',
+        state: 'CLAIMED',
+        bound: true,
+        label: '   ');
+    const garbled = DeviceView(
+        id: _deviceId,
+        model: 'BKL1',
+        state: 'CLAIMED',
+        bound: true,
+        label: '\uFFFD\uFFFD车');
+    expect(named.displayName, '通勤车');
+    expect(blank.displayName, _deviceId);
+    expect(garbled.displayName, _deviceId);
+  });
 }

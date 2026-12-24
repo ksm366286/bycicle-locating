@@ -1,16 +1,65 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'core/nfc/nfc_reader.dart';
+import 'core/providers.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
 
-/// 应用根组件。只负责主题与路由，不放业务状态。
-class BklApp extends ConsumerWidget {
+/// 应用根组件。负责主题、路由以及系统级 NFC 触碰入站转发。
+class BklApp extends ConsumerStatefulWidget {
   const BklApp({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<BklApp> createState() => _BklAppState();
+}
+
+class _BklAppState extends ConsumerState<BklApp> {
+  StreamSubscription<BindTag>? _nfcSub;
+
+  @override
+  void initState() {
+    super.initState();
+    final reader = ref.read(nfcReaderProvider);
+    _nfcSub = reader.incomingTags.listen(_openBindTag);
+    unawaited(_consumeInitialTag(reader));
+  }
+
+  Future<void> _consumeInitialTag(NfcReader reader) async {
+    final tag = await reader.takeInitialTag();
+    if (tag != null && mounted) {
+      _openBindTag(tag);
+    }
+  }
+
+  void _openBindTag(BindTag tag) {
+    if (!mounted) return;
+    final router = ref.read(appRouterProvider);
+    final target = Uri(
+      path: '/bind',
+      queryParameters: {'d': tag.deviceId, 'c': tag.claimCode},
+    ).toString();
+    final currentPath = router.routeInformationProvider.value.uri.path;
+    if (currentPath == '/bind' || currentPath == '/device/pair') {
+      router.pushReplacement(target);
+    } else if (currentPath == '/login') {
+      router.go(target);
+    } else {
+      router.push(target);
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_nfcSub?.cancel());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final router = ref.watch(appRouterProvider);
     return CupertinoApp.router(
       title: '自行车定位',

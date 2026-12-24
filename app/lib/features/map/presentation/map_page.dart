@@ -36,7 +36,14 @@ class MapPage extends ConsumerWidget {
                     message: '点击右上角 + 添加车辆。',
                   ),
                 )
-              : _VehicleCard(device: selected),
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _VehicleCard(device: selected),
+                    const SizedBox(height: 12),
+                    _FindNearbyCard(device: selected),
+                  ],
+                ),
         ),
       ],
     );
@@ -63,7 +70,7 @@ class _VehicleCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(device.label ?? device.id,
+                    Text(device.displayName,
                         style: TextStyle(
                             fontSize: 17,
                             fontWeight: FontWeight.w600,
@@ -72,6 +79,49 @@ class _VehicleCard extends StatelessWidget {
                     Text('管理车辆',
                         style: TextStyle(
                             fontSize: 15,
+                            color: CupertinoColors.secondaryLabel
+                                .resolveFrom(context))),
+                  ],
+                ),
+              ),
+              Icon(CupertinoIcons.chevron_right,
+                  size: 18,
+                  color: CupertinoColors.tertiaryLabel.resolveFrom(context)),
+            ],
+          ),
+        ),
+      );
+}
+
+class _FindNearbyCard extends StatelessWidget {
+  const _FindNearbyCard({required this.device});
+
+  final DeviceView device;
+
+  @override
+  Widget build(BuildContext context) => CupertinoButton(
+        padding: EdgeInsets.zero,
+        onPressed: () => context.push('/device/find'),
+        child: AppSurface(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+          child: Row(
+            children: [
+              Icon(CupertinoIcons.dot_radiowaves_left_right,
+                  size: 24, color: CupertinoTheme.of(context).primaryColor),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('蓝牙近场查找',
+                        style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                            color: CupertinoColors.label.resolveFrom(context))),
+                    const SizedBox(height: 2),
+                    Text('感应车辆距离与响铃找车',
+                        style: TextStyle(
+                            fontSize: 14,
                             color: CupertinoColors.secondaryLabel
                                 .resolveFrom(context))),
                   ],
